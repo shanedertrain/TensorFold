@@ -15,6 +15,7 @@ pub const Facts = struct {
     step_ms: f64, // one more draft's cost (timed at load); the rule prices a round as forward(rows) + step_ms x drafts
     prior: []const f64 = &.{}, // acceptance by depth until a stream has its own
     plain_guard: bool = true, // plain rounds compete with drafted depths (the rule may choose no drafts)
+    plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
     batched: bool = false, // hold() runs a shared round's streams as one batch
     stream_bytes: usize = 0, // device bytes each opened stream holds (its caches), for memory admission
     trees: bool = false, // hold() takes a tree of lanes (Hold.lanes), each lane its parent's rank-r token

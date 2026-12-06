@@ -4,6 +4,7 @@
 
 #include "common/dspark_pick.cuh"
 #include "common/reduce.cuh"
+#include "common/qmm_frag.cuh"
 
 namespace ink2d {
 
@@ -331,6 +332,17 @@ extern "C" __global__ void tf_ink2_dsp_pick_rows(const unsigned char* __restrict
     tf_common::dspark_pick<0x7fffffff>(picks + (size_t)r * 16, world, rows * 16, walk + (size_t)r * T, j);
 }
 
+extern "C" __global__ void tf_ink2_dsp_pick_rows_map(const unsigned char* __restrict__ picks, int world, int rows,
+                                                     int* __restrict__ walk, int T, int j,
+                                                     const unsigned int* __restrict__ hot_vocab) {
+    const int r = blockIdx.x;
+    tf_common::dspark_pick<0x7fffffff>(picks + (size_t)r * 16, world, rows * 16, walk + (size_t)r * T, j);
+    if (threadIdx.x == 0 && hot_vocab != nullptr) {
+        const int idx = walk[(size_t)r * T + j + 1];
+        walk[(size_t)r * T + j + 1] = static_cast<int>(hot_vocab[idx]);
+    }
+}
+
 // The ranks' (value, id) picks to walk[j + 1]: MiniMax M3's merge, with 0x7fffffff when no value beats -Inf.
 extern "C" __global__ void tf_ink2_dsp_pick_merge(const unsigned char* __restrict__ picks, int world, int stride,
                                                   int* __restrict__ walk, int j) {
@@ -344,17 +356,51 @@ extern "C" __global__ void tf_ink2_mini_tap(const uint16_t* src, uint16_t* taps,
         src[static_cast<size_t>(row) * width + col];
 }
 
-// Mini's hidden_out cannot use DSpark's vocabulary fold: its output goes through the target unembedding.
-extern "C" __global__ void tf_ink2_mini_hidden(const uint16_t* y, long long ystride,
-                                               const uint16_t* latent, const uint16_t* w,
-                                               const uint16_t* bias, uint16_t* out, int width, int rank) {
+// General tap bridge: copy a target visit row into its interleaved taps_n-tap block.
+extern "C" __global__ void tf_ink2_tap_n(const uint16_t* src, uint16_t* taps, int rows, int channel, int taps_n, int width) {
+    const int row = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows && col < width) taps[(static_cast<size_t>(row) * taps_n + channel) * width + col] =
+        src[static_cast<size_t>(row) * width + col];
+}
+
+// Mini's hidden_out: 8 warps/CTA (1 warp per output element c), coalesced uint4 loads on w[c, 0..rank).
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_mini_hidden(
+    const uint16_t* __restrict__ y, long long ystride,
+    const uint16_t* __restrict__ latent, const uint16_t* __restrict__ w,
+    const uint16_t* __restrict__ bias, uint16_t* __restrict__ out, int width, int rank) {
+    using namespace ink2d;
+    __shared__ float slat[256];
     const int stream = blockIdx.y;
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < width; c += gridDim.x * blockDim.x) {
-        float v = ink2d::bf(y[static_cast<size_t>(stream) * ystride + c]) + ink2d::bf(bias[c]);
-        for (int r = 0; r < rank; ++r)
-            v += ink2d::bf(w[static_cast<size_t>(c) * rank + r]) *
-                 ink2d::bf(latent[static_cast<size_t>(stream) * rank + r]);
-        out[static_cast<size_t>(stream) * width + c] = ink2d::tobf(v);
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int c = blockIdx.x * 8 + wp;
+    if (rank == 256) {
+        slat[tid] = bf(latent[static_cast<size_t>(stream) * 256 + tid]);
+        __syncthreads();
+        if (c >= width) return;
+        const int r0 = lane * 8;
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + static_cast<size_t>(c) * 256 + r0));
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s += bf(static_cast<uint16_t>(wa[i] & 0xffffu)) * slat[r0 + 2 * i];
+            s += bf(static_cast<uint16_t>(wa[i] >> 16)) * slat[r0 + 2 * i + 1];
+        }
+        s = tf_common::warp_sum(s);
+        if (lane == 0) {
+            const float v = bf(y[static_cast<size_t>(stream) * ystride + c]) + bf(bias[c]) + s;
+            out[static_cast<size_t>(stream) * width + c] = tobf(v);
+        }
+        return;
+    }
+    if (c >= width) return;
+    float s = 0.0f;
+    for (int r = lane; r < rank; r += 32)
+        s += bf(w[static_cast<size_t>(c) * rank + r]) * bf(latent[static_cast<size_t>(stream) * rank + r]);
+    s = tf_common::warp_sum(s);
+    if (lane == 0) {
+        const float v = bf(y[static_cast<size_t>(stream) * ystride + c]) + bf(bias[c]) + s;
+        out[static_cast<size_t>(stream) * width + c] = tobf(v);
     }
 }
 

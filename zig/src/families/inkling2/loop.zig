@@ -65,10 +65,18 @@ pub fn selectPromptRowsForBudgetOpts(
 }
 
 pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
-    if (rank != 1) return error.Inkling2LoopOneRankOnly;
+    return validateLoadTp(c, rank, images);
+}
+
+pub fn validateLoadTp(c: *const config.Config, world: usize, images: bool) !void {
     if (images) return error.Inkling2LoopTextOnly;
-    const lp = c.text.loop orelse return error.Inkling2LoopRequired;
-    if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
+    if (c.text.loop) |lp| {
+        if (world != 1) return error.Inkling2LoopOneRankOnly;
+        if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
+    } else {
+        if (world != 1 and world != 2 and world != 4 and world != 8) return error.UnsupportedTpWorld;
+        _ = try c.text.localText(@intCast(world));
+    }
 }
 
 pub const SnapshotSlot = struct {

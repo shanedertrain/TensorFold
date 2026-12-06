@@ -206,9 +206,9 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_topk_pad(
     __shared__ float chosen[32];
     __shared__ int chosen_id[32];
     const int per = (E + 31) >> 5;
-    float sel[8];
+    float sel[16];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         const int e = lane + (i << 5);
         sel[i] = (i < per && e < E) ? scores[row * E + e] + bias[e] : -INFINITY;
     }
@@ -233,6 +233,31 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_topk_pad(
         for (int k = 0; k < K; ++k) { pick[row * stride + k] = chosen_id[k]; wts[row * stride + k] = chosen[k] / (t + 1e-20f) * scale; }
         if (pad_sentinel >= 0) { pick[row * stride + K] = pad_sentinel; wts[row * stride + K] = 0.0f; }
     }
+}
+
+// Expert-parallel pick remap for TP ranks: keep [e0, e1) shifted to [0, e1-e0), mask others to sentinel with weight 0.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_ep_remap(
+    int* __restrict__ pick, float* __restrict__ wts, int total, int e0, int e1, int sentinel) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= total) return;
+    const int id = pick[i];
+    if (id >= e0 && id < e1) {
+        pick[i] = id - e0;
+    } else {
+        pick[i] = sentinel;
+        wts[i] = 0.0f;
+    }
+}
+
+// Copy [rows, dst_cols] BF16 slice starting at column col0 from [rows, src_cols].
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_slice_cols_bf16(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int rows, int src_cols, int dst_cols, int col0) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = rows * dst_cols;
+    if (i >= total) return;
+    const int r = i / dst_cols;
+    const int c = i - r * dst_cols;
+    dst[i] = src[static_cast<size_t>(r) * src_cols + col0 + c];
 }
 
 // Fast hoisted-weight static short causal conv for attn_conv (mode=1) and mlp_conv (mode=2), bit-exact with ops.cu.

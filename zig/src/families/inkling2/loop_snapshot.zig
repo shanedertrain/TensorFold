@@ -9,6 +9,7 @@ pub const Saved = struct {
     passes: u32,
     hidden: u32,
     kv_int8: bool = false,
+    tp_id: u64 = 0,
     buf: cuda.DeviceBuffer,
 };
 

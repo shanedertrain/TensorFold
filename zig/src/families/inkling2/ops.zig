@@ -53,18 +53,30 @@ pub const Kernels = struct {
     rowdot_reg: cuda.Function,
     rowdot_pair: cuda.Function,
     rowdot_v288: cuda.Function,
+    rowdot_v576: cuda.Function,
+    rowdot_pair_v576: cuda.Function,
+    rowdot_quad_v576: cuda.Function,
+    rowdot_quad_nr_v576: cuda.Function,
     rowdot_pair_v288: cuda.Function,
     router_topk_v288: cuda.Function,
     router_topk_tc16: cuda.Function,
     router_topk_1u_w3: cuda.Function,
+    router_topk_1u_w3_384_4608: cuda.Function,
+    router_topk_nr_w3_384_4608: cuda.Function,
     rowdot_tc_small: cuda.Function,
     rowdot_tc_small_w3: cuda.Function,
     rowdot_tc_mid: cuda.Function,
     conv_static_p5: cuda.Function,
     mix_fast: cuda.Function,
+    mix_fast_1024: cuda.Function,
+    mix_mb: cuda.Function,
+    mix_mb_rot512: cuda.Function,
+    conv_mix_mb_rot512: cuda.Function,
     conv_kv: cuda.Function,
     conv_static: cuda.Function,
     topk_pad: cuda.Function,
+    ep_remap: cuda.Function,
+    slice_cols_bf16: cuda.Function,
     top1_p1: cuda.Function,
     top1_p2: cuda.Function,
     prompt_tail: cuda.Function,
@@ -99,18 +111,30 @@ pub const Kernels = struct {
             .rowdot_reg = try rows_mod.function("tf_ink2_rowdot_reg"),
             .rowdot_pair = try rows_mod.function("tf_ink2_rowdot_pair"),
             .rowdot_v288 = try rows_mod.function("tf_ink2_rowdot_v288"),
+            .rowdot_v576 = try rows_mod.function("tf_ink2_rowdot_v576"),
+            .rowdot_pair_v576 = try rows_mod.function("tf_ink2_rowdot_pair_v576"),
+            .rowdot_quad_v576 = try rows_mod.function("tf_ink2_rowdot_quad_v576"),
+            .rowdot_quad_nr_v576 = try rows_mod.function("tf_ink2_rowdot_quad_nr_v576"),
             .rowdot_pair_v288 = try rows_mod.function("tf_ink2_rowdot_pair_v288"),
             .router_topk_v288 = try rows_mod.function("tf_ink2_router_topk_v288"),
             .router_topk_tc16 = try rows_mod.function("tf_ink2_router_topk_tc16"),
             .router_topk_1u_w3 = try rows_mod.function("tf_ink2_router_topk_1u_w3"),
+            .router_topk_1u_w3_384_4608 = try rows_mod.function("tf_ink2_router_topk_1u_w3_384_4608"),
+            .router_topk_nr_w3_384_4608 = try rows_mod.function("tf_ink2_router_topk_nr_w3_384_4608"),
             .rowdot_tc_small = try rows_mod.function("tf_ink2_rowdot_tc_small"),
             .rowdot_tc_small_w3 = try rows_mod.function("tf_ink2_rowdot_tc_small_w3"),
             .rowdot_tc_mid = try rows_mod.function("tf_ink2_rowdot_tc_mid"),
             .conv_static_p5 = try rows_mod.function("tf_ink2_conv_static_p5"),
             .mix_fast = try rows_mod.function("tf_ink2_mix_fast"),
+            .mix_fast_1024 = try rows_mod.function("tf_ink2_mix_fast_1024"),
+            .mix_mb = try rows_mod.function("tf_ink2_mix_mb"),
+            .mix_mb_rot512 = try rows_mod.function("tf_ink2_mix_mb_rot512"),
+            .conv_mix_mb_rot512 = try rows_mod.function("tf_ink2_conv_mix_mb_rot512"),
             .conv_kv = try rows_mod.function("tf_ink2_conv_kv"),
             .conv_static = try rows_mod.function("tf_ink2_conv_static"),
             .topk_pad = try rows_mod.function("tf_ink2_topk_pad"),
+            .ep_remap = try rows_mod.function("tf_ink2_ep_remap"),
+            .slice_cols_bf16 = try rows_mod.function("tf_ink2_slice_cols_bf16"),
             .top1_p1 = try rows_mod.function("tf_ink2_top1_p1"),
             .top1_p2 = try rows_mod.function("tf_ink2_top1_p2"),
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
@@ -166,7 +190,62 @@ pub fn mixOpt(k: *const Kernels, s: cuda.Stream, m: MixArgs, fast: bool) !void {
     a.add(m);
     if (fast and m.c <= 5 * 512 and m.n_blocks + 1 <= 5 and (m.nq == 1 or m.nq == 3) and (m.query != 0 or m.nq == 1))
         return go(k.mix_fast, s, .{ .x = @intCast(m.rows) }, 512, &a);
+    if (fast and m.c <= 5 * 1024 and m.n_blocks + 1 <= 7 and (m.nq == 1 or m.nq == 3) and (m.query != 0 or m.nq == 1))
+        return go(k.mix_fast_1024, s, .{ .x = @intCast(m.rows) }, 1024, &a);
     try go(if (m.rows <= 16) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
+}
+
+pub fn mixOptMb(k: *const Kernels, s: cuda.Stream, m: MixArgs, fast: bool, scratch: u64) !void {
+    if (fast and scratch != 0 and m.c == 4608 and m.rows <= 8 and m.n_blocks + 1 <= 9 and (m.nq == 1 or m.nq == 3) and (m.query != 0 or m.nq == 1)) {
+        var a: cuda.Args = .{};
+        a.add(m);
+        a.add(scratch);
+        return go(k.mix_mb, s, .{ .x = 9, .y = @intCast(m.rows) }, 512, &a);
+    }
+    return mixOpt(k, s, m, fast);
+}
+
+
+/// Fused post-attn conv (mode 1) + optional boundary copy + 9-CTA Block AttnRes + RMSNorm + 512-pt FWHT + INT8 quant (C=4608).
+pub fn convMixMbRot512(
+    k: *const Kernels, s: cuda.Stream, m: MixArgs, scratch: u64,
+    isign: u64, xq: u64, ldq: u32, xamax: u64, xsum: u64,
+    conv_x: u64, conv_state_in: u64, conv_state_out: u64, conv_w: u64, base_in: u64, copy_dst: u64, resid_out: u64,
+    segs: u64, hist: u64, state_stride: i64, multi_row_stream: i32, mode2: i32,
+) !void {
+    var a: cuda.Args = .{};
+    a.add(m);
+    a.add(scratch);
+    a.add(isign);
+    a.add(xq);
+    a.add(@as(i32, @intCast(ldq)));
+    a.add(xamax);
+    a.add(xsum);
+    a.add(conv_x);
+    a.add(conv_state_in);
+    a.add(conv_state_out);
+    a.add(conv_w);
+    a.add(base_in);
+    a.add(copy_dst);
+    a.add(resid_out);
+    a.add(segs);
+    a.add(hist);
+    a.add(state_stride);
+    a.add(multi_row_stream);
+    a.add(mode2);
+    try go(k.conv_mix_mb_rot512, s, .{ .x = 9, .y = @intCast(m.rows) }, 512, &a);
+}
+
+pub fn mixMbRot512(k: *const Kernels, s: cuda.Stream, m: MixArgs, scratch: u64, isign: u64, xq: u64, ldq: usize, xamax: u64, xsum: u64) !void {
+    var a: cuda.Args = .{};
+    a.add(m);
+    a.add(scratch);
+    a.add(isign);
+    a.add(xq);
+    a.add(int(ldq));
+    a.add(xamax);
+    a.add(xsum);
+    try go(k.mix_mb_rot512, s, .{ .x = 9, .y = @intCast(m.rows) }, 512, &a);
 }
 
 /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
@@ -178,15 +257,31 @@ pub fn rowdotOpt(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, ro
     return rowdotActOpt(k, s, x, w, out, rows, j, c, out_bf16, @intFromBool(sigmoid), fast);
 }
 
+var rowdot_warp_max: ?usize = null;
+/// TF_HC_ROWDOT_WARP_MAX (default 128; 0 = stock): largest row count sent to rowdot_warp instead of rowdot_tiles.
+fn rowdotWarpMax() usize {
+    if (rowdot_warp_max) |v| return v;
+    const v = @import("sys").environment.read(u32, "TF_HC_ROWDOT_WARP_MAX", 128) catch 128;
+    rowdot_warp_max = v;
+    return v;
+}
+
 /// rowdot with explicit `act`: 0 = linear, 1 = sigmoid, 2 = BF16-round (FP32 output).
 pub fn rowdotActOpt(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, act: i32, fast: bool) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
-    if (rows >= 32 and !out_bf16 and c % 128 == 0) { // prompt rows: 32 x 16 tiles, the same sums in the same order
+    // hill-climb E01: decode-sized batches (32..warp_max rows) take rowdot_warp, the same per-lane column order and
+    // xor tree as rowdot_tiles (bit-identical), with rows x j warps instead of (rows/32) x (j/16) blocks.
+    const warp_ok = fast and c % 256 == 0 and (x | w) % 16 == 0 and j <= 512;
+    if (rows >= 32 and !out_bf16 and c % 128 == 0 and !(warp_ok and rows <= rowdotWarpMax())) { // prompt rows: 32 x 16 tiles, the same sums in the same order
         for ([_]i32{ int(rows), int(j), int(c), act }) |v| a.add(v);
         return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
     }
-    if (fast and c % 256 == 0 and (x | w) % 16 == 0 and j <= 256) {
+    if (fast and rows <= 16 and c == 4608 and (x | w) % 16 == 0 and j <= 512) {
+        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
+        return go(k.rowdot_v576, s, .{ .x = @intCast(j), .y = @intCast(rows) }, 288, &a);
+    }
+    if (fast and c % 256 == 0 and (x | w) % 16 == 0 and j <= 512) {
         for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
         return go(k.rowdot_warp, s, .{ .x = @intCast(rows), .y = @intCast(j) }, 32, &a);
     }
@@ -210,7 +305,7 @@ pub fn rowdotP3(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, row
         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
         return go(k.rowdot_tc_fast, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 63) / 64) }, 128, &a);
     }
-    if (rows <= 16 and c % 256 == 0 and j <= 256) {
+    if (rows <= 16 and c % 256 == 0 and j <= 512) {
         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
         if (j >= 64 and rows > 1) {
             return cuda.launch.launch(k.rowdot_reg, .{ .grid = .{ .x = @intCast(j) }, .block = .{ .x = 32, .y = @intCast(@min(rows, 8)) } }, s, &a);
@@ -222,6 +317,12 @@ pub fn rowdotP3(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, row
 
 /// 288t uint4 rowdot for C=2304, rows<=16 (falls back to rowdotP3 otherwise).
 pub fn rowdotP4(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, act: i32) !void {
+    if (rows <= 16 and c == 4608 and j <= 512 and (x | w) % 16 == 0) {
+        var a: cuda.Args = .{};
+        for ([_]u64{ x, w, out }) |v| a.add(v);
+        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
+        return go(k.rowdot_v576, s, .{ .x = @intCast(j), .y = @intCast(rows) }, 288, &a);
+    }
     if (rows <= 16 and c == 2304 and j <= 256) {
         var a: cuda.Args = .{};
         for ([_]u64{ x, w, out }) |v| a.add(v);
@@ -231,8 +332,39 @@ pub fn rowdotP4(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, row
     return rowdotP3(k, s, x, w, out, rows, j, c, out_bf16, act);
 }
 
+
+/// Fused 288t 2-row-per-CTA quad rowdot (wk + wv + wr + sink) for C=4608, rows<=16, out_bf16=true, act=0.
+pub fn rowdotQuadV576(
+    k: *const Kernels, s: cuda.Stream,
+    x0: u64, w0: u64, o0: u64, j0: usize,
+    x1: u64, w1: u64, o1: u64, j1: usize,
+    x2: u64, w2: u64, o2: u64, j2: usize,
+    x3: u64, w3: u64, o3: u64, j3: usize,
+    rows: usize, c: usize,
+) !void {
+    const n_tot = ((j0 + 1) >> 1) + ((j1 + 1) >> 1) + ((j2 + 1) >> 1) + ((j3 + 1) >> 1);
+    var a: cuda.Args = .{};
+    a.add(x0); a.add(w0); a.add(o0); a.add(int(j0));
+    a.add(x1); a.add(w1); a.add(o1); a.add(int(j1));
+    a.add(x2); a.add(w2); a.add(o2); a.add(int(j2));
+    a.add(x3); a.add(w3); a.add(o3); a.add(int(j3));
+    if (rows >= 2 and rows <= 16) {
+        a.add(int(rows));
+        a.add(int(c));
+        return go(k.rowdot_quad_nr_v576, s, .{ .x = @intCast(n_tot) }, 288, &a);
+    }
+    a.add(int(c));
+    return go(k.rowdot_quad_v576, s, .{ .x = @intCast(n_tot), .y = @intCast(rows) }, 288, &a);
+}
+
 /// 288t uint4 batched pair rowdot for k_dynamic + v_dynamic (C=2304, rows<=16).
 pub fn rowdotPairP4(k: *const Kernels, s: cuda.Stream, x0: u64, w0: u64, o0: u64, x1: u64, w1: u64, o1: u64, rows: usize, j: usize, c: usize, out_bf16: bool, act: i32) !void {
+    if (rows <= 16 and c == 4608 and j <= 512 and (x0 | w0 | x1 | w1) % 16 == 0) {
+        var a: cuda.Args = .{};
+        for ([_]u64{ x0, w0, o0, x1, w1, o1 }) |v| a.add(v);
+        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), act }) |v| a.add(v);
+        return cuda.launch.launch(k.rowdot_pair_v576, .{ .grid = .{ .x = @intCast(j), .y = 2, .z = @intCast(rows) }, .block = .{ .x = 288 } }, s, &a);
+    }
     if (rows <= 16 and c == 2304) {
         var a: cuda.Args = .{};
         for ([_]u64{ x0, w0, o0, x1, w1, o1 }) |v| a.add(v);
@@ -272,6 +404,31 @@ pub fn routerTopkP5(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, bias: u64
     try go(k.router_topk_tc16, s, .{ .x = 64 }, 288, &a);
 }
 
+pub fn routerTopkP5Small(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, bias: u64, scores: u64, pick: u64, wts: u64, done: u64, c: usize, scale: f32, pad_sentinel: i32, ep_e0: i32, ep_e1: i32, ep_loc: i32) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ x, w, bias, scores, pick, wts, done }) |v| a.add(v);
+    a.add(int(c));
+    a.add(scale);
+    a.add(pad_sentinel);
+    a.add(ep_e0);
+    a.add(ep_e1);
+    a.add(ep_loc);
+    try go(k.router_topk_1u_w3_384_4608, s, .{ .x = 192 }, 288, &a);
+}
+
+pub fn routerTopkP5SmallNr(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, bias: u64, scores: u64, pick: u64, wts: u64, done: u64, rows: usize, c: usize, scale: f32, pad_sentinel: i32, ep_e0: i32, ep_e1: i32, ep_loc: i32) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ x, w, bias, scores, pick, wts, done }) |v| a.add(v);
+    a.add(int(rows));
+    a.add(int(c));
+    a.add(scale);
+    a.add(pad_sentinel);
+    a.add(ep_e0);
+    a.add(ep_e1);
+    a.add(ep_loc);
+    try go(k.router_topk_nr_w3_384_4608, s, .{ .x = 192 }, 288, &a);
+}
+
 /// Compact TC rowdot for prefill small-J (16x32 split-K for >=256r J<=32, 16x8 for <512r, 64x32 otherwise).
 pub fn rowdotTcSmall(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, act: i32) !void {
     var a: cuda.Args = .{};
@@ -286,14 +443,26 @@ pub fn rowdotTcSmall(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64
     try go(k.rowdot_tc_small, s, .{ .x = @intCast((rows + 63) / 64), .y = @intCast((j + 31) / 32) }, 128, &a);
 }
 
+var conv_split: ?u32 = null;
+/// TF_HC_CONV_SPLIT (default 1 = stock; 2, 3, 4, 6, 9): channel blocks per stream for conv_static_p5 (288 / split threads each).
+fn convSplit() u32 {
+    if (conv_split) |v| return v;
+    const v = @import("sys").environment.read(u32, "TF_HC_CONV_SPLIT", 1) catch 1;
+    conv_split = if (v == 2 or v == 3 or v == 4 or v == 6 or v == 9) v else 1;
+    return conv_split.?;
+}
+
 /// 288t uint4/float4 vectorized static causal conv for C=2304 (fallback to convOpt otherwise).
 pub fn convP5(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize, p3_opt: bool, p5_opt: bool) !void {
-    if (p5_opt and c.c == 2304 and c.dyn == 0 and c.parts == 1 and c.x_bf16 == 1 and c.round_in == 0 and (c.mode == 1 or c.mode == 2)) {
+    if (p5_opt and (c.c == 2304 or c.c == 4608) and c.dyn == 0 and c.parts == 1 and c.x_bf16 == 1 and c.round_in == 0 and (c.mode == 1 or c.mode == 2)) {
         const chunk: i32 = if (c.rows <= 256) 8 else 32;
         var a: cuda.Args = .{};
         a.add(c);
         a.add(chunk);
         const gx: u32 = @intCast(std.math.divCeil(i32, c.rows, chunk) catch unreachable);
+        const split = if (convSplit() == 1 and c.c == 4608) @as(u32, 6) else convSplit();
+        const gz: u32 = @as(u32, @intCast(@divExact(c.c, 2304))) * split;
+        if (gz > 1) return cuda.launch.launch(k.conv_static_p5, .{ .grid = .{ .x = gx, .y = @intCast(streams), .z = gz }, .block = .{ .x = 288 / split } }, s, &a);
         return go(k.conv_static_p5, s, .{ .x = gx, .y = @intCast(streams) }, 288, &a);
     }
     return convOpt(k, s, c, streams, p3_opt);
@@ -309,7 +478,7 @@ pub fn rowdotPair(k: *const Kernels, s: cuda.Stream, x0: u64, w0: u64, o0: u64, 
 
 /// Register-only E=128 K=8 top-K with optional sentinel padding (stride K+1 when pad_sentinel >= 0).
 pub fn topkPad(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32, pad_sentinel: i32) !void {
-    if (experts > 256 or top > 32) return error.Inkling2RouterShape;
+    if (experts > 512 or top > 32) return error.Inkling2RouterShape;
     var a: cuda.Args = .{};
     for ([_]u64{ scores, bias, pick, wts }) |v| a.add(v);
     a.add(int(experts));
@@ -317,6 +486,31 @@ pub fn topkPad(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: 
     a.add(scale);
     a.add(pad_sentinel);
     try go(k.topk_pad, s, .{ .x = @intCast(rows) }, 32, &a);
+}
+
+pub fn epRemap(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, total: usize, e0: usize, e1: usize, sentinel: usize) !void {
+    if (total == 0) return;
+    var a: cuda.Args = .{};
+    a.add(pick);
+    a.add(wts);
+    a.add(int(total));
+    a.add(int(e0));
+    a.add(int(e1));
+    a.add(int(sentinel));
+    try go(k.ep_remap, s, .{ .x = @intCast((total + 255) / 256) }, 256, &a);
+}
+
+pub fn sliceColsBf16(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usize, src_cols: usize, dst_cols: usize, col0: usize) !void {
+    const total = rows * dst_cols;
+    if (total == 0) return;
+    var a: cuda.Args = .{};
+    a.add(src);
+    a.add(dst);
+    a.add(int(rows));
+    a.add(int(src_cols));
+    a.add(int(dst_cols));
+    a.add(int(col0));
+    try go(k.slice_cols_bf16, s, .{ .x = @intCast((total + 255) / 256) }, 256, &a);
 }
 
 /// The router's picks and weights from fp32 sigmoid scores [rows, experts] and the selection bias.

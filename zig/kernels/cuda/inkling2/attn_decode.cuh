@@ -3,7 +3,7 @@
 
 namespace ink2 {
 
-constexpr int kDecMaxGrp = 4;
+constexpr int kDecMaxGrp = 8;
 
 __device__ __forceinline__ void decEmit4(
     const float (&O)[4][2], float M, float L, const uint16_t* __restrict__ sink,

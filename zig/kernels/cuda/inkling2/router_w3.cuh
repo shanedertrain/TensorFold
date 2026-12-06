@@ -169,6 +169,286 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_router_topk_1u_w3(
   }
 }
 
+// Fast 1u router + top-K for Inkling-2-Small (E=384, C=4608, K=8): 96 CTAs x 4 experts/CTA (grid=96, block=288).
+extern "C" __global__ void __launch_bounds__(288) tf_ink2_router_topk_1u_w3_384_4608(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, const float* __restrict__ bias,
+    float* __restrict__ scores, int* __restrict__ pick, float* __restrict__ wts,
+    unsigned* __restrict__ done, int C, float scale, int pad_sentinel, int ep_e0, int ep_e1, int ep_loc) {
+  using namespace ink2rw3;
+  __shared__ float sh[2][9];
+  __shared__ int is_last;
+
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5;
+  const int b0 = tid * 8, b1 = b0 + 2304;
+  const int e0 = static_cast<int>(blockIdx.x) * 2;
+
+  const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(x + b0));
+  const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(x + b1));
+  const uint16_t* wk0 = W + static_cast<size_t>(e0) * C;
+  const uint16_t* wk1 = W + static_cast<size_t>(e0 + 1) * C;
+  const uint4 w0a = __ldg(reinterpret_cast<const uint4*>(wk0 + b0));
+  const uint4 w0b = __ldg(reinterpret_cast<const uint4*>(wk0 + b1));
+  const uint4 w1a = __ldg(reinterpret_cast<const uint4*>(wk1 + b0));
+  const uint4 w1b = __ldg(reinterpret_cast<const uint4*>(wk1 + b1));
+
+  const uint32_t xa0[4] = {x0.x, x0.y, x0.z, x0.w};
+  const uint32_t xa1[4] = {x1.x, x1.y, x1.z, x1.w};
+  float xf0[8], xf1[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    xf0[2 * i] = bf(static_cast<uint16_t>(xa0[i] & 0xffffu));
+    xf0[2 * i + 1] = bf(static_cast<uint16_t>(xa0[i] >> 16));
+    xf1[2 * i] = bf(static_cast<uint16_t>(xa1[i] & 0xffffu));
+    xf1[2 * i + 1] = bf(static_cast<uint16_t>(xa1[i] >> 16));
+  }
+
+  const uint32_t wa0[4] = {w0a.x, w0a.y, w0a.z, w0a.w};
+  const uint32_t wb0[4] = {w0b.x, w0b.y, w0b.z, w0b.w};
+  float acc0 = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    acc0 = __fadd_rn(acc0, __fmul_rn(xf0[2 * i], bf(static_cast<uint16_t>(wa0[i] & 0xffffu))));
+    acc0 = __fadd_rn(acc0, __fmul_rn(xf0[2 * i + 1], bf(static_cast<uint16_t>(wa0[i] >> 16))));
+    acc0 = __fadd_rn(acc0, __fmul_rn(xf1[2 * i], bf(static_cast<uint16_t>(wb0[i] & 0xffffu))));
+    acc0 = __fadd_rn(acc0, __fmul_rn(xf1[2 * i + 1], bf(static_cast<uint16_t>(wb0[i] >> 16))));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, o));
+
+  const uint32_t wa1[4] = {w1a.x, w1a.y, w1a.z, w1a.w};
+  const uint32_t wb1[4] = {w1b.x, w1b.y, w1b.z, w1b.w};
+  float acc1 = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    acc1 = __fadd_rn(acc1, __fmul_rn(xf0[2 * i], bf(static_cast<uint16_t>(wa1[i] & 0xffffu))));
+    acc1 = __fadd_rn(acc1, __fmul_rn(xf0[2 * i + 1], bf(static_cast<uint16_t>(wa1[i] >> 16))));
+    acc1 = __fadd_rn(acc1, __fmul_rn(xf1[2 * i], bf(static_cast<uint16_t>(wb1[i] & 0xffffu))));
+    acc1 = __fadd_rn(acc1, __fmul_rn(xf1[2 * i + 1], bf(static_cast<uint16_t>(wb1[i] >> 16))));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, o));
+
+  if (lane == 0) {
+    sh[0][w] = acc0;
+    sh[1][w] = acc1;
+  }
+  __syncthreads();
+
+  if (w < 2) {
+    float v = lane < 9 ? sh[w][lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) st_cg_f32(scores + e0 + w, 1.0f / (1.0f + expf(-v)));
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    const unsigned old = arrive_acq_rel(done, 1u);
+    is_last = (old == 191u) ? 1 : 0;
+    if (old == 191u) st_release_u32(done, 0u);
+  }
+  __syncthreads();
+  if (!is_last || w != 0) return;
+
+  float sc[12], sel[12];
+#pragma unroll
+  for (int i = 0; i < 12; ++i) {
+    const int ex = lane + (i << 5);
+    sc[i] = ld_cg_f32(scores + ex);
+    sel[i] = sc[i] + __ldg(bias + ex);
+  }
+  int my_id = 0;
+  float my_sc = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    float v = sel[0];
+    int id = lane;
+#pragma unroll
+    for (int i = 1; i < 12; ++i) {
+      if (sel[i] > v) { v = sel[i]; id = lane + (i << 5); }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    const int got = __shfl_sync(0xffffffffu, id, 0);
+    const int gl = got & 31, gi = got >> 5;
+    float local_sc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 12; ++i) if (gi == i) local_sc = sc[i];
+    const float gs = __shfl_sync(0xffffffffu, local_sc, gl);
+    if (lane == k) { my_id = got; my_sc = gs; }
+    if (gl == lane) {
+#pragma unroll
+      for (int i = 0; i < 12; ++i) if (gi == i) sel[i] = -INFINITY;
+    }
+  }
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) sum += __shfl_sync(0xffffffffu, my_sc, k);
+  if (lane < 8) {
+    float w_val = my_sc / (sum + 1e-20f) * scale;
+    int p_val = my_id;
+    if (ep_loc > 0) {
+      if (p_val >= ep_e0 && p_val < ep_e1) p_val -= ep_e0;
+      else { p_val = ep_loc; w_val = 0.0f; }
+    }
+    pick[lane] = p_val;
+    wts[lane] = w_val;
+  } else if (pad_sentinel >= 0 && lane == 8) {
+    pick[8] = ep_loc > 0 ? ep_loc : pad_sentinel;
+    wts[8] = 0.0f;
+  }
+}
+
+// Multi-row router + top-K + EP remap for Inkling-2-Small (E=384, C=4608, K=8, rows=2..32):
+// loads W[e0], W[e0+1] once across all rows in 192 CTAs x 288 threads; last CTA runs top-8 across 9 warps.
+extern "C" __global__ void __launch_bounds__(288) tf_ink2_router_topk_nr_w3_384_4608(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, const float* __restrict__ bias,
+    float* __restrict__ scores, int* __restrict__ pick, float* __restrict__ wts,
+    unsigned* __restrict__ done, int rows, int C, float scale, int pad_sentinel, int ep_e0, int ep_e1, int ep_loc) {
+  using namespace ink2rw3;
+  __shared__ float sh[32][2][9];
+  __shared__ int is_last;
+
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5;
+  const int b0 = tid * 8, b1 = b0 + 2304;
+  const int e0 = static_cast<int>(blockIdx.x) * 2;
+
+  const uint16_t* wk0 = W + static_cast<size_t>(e0) * C;
+  const uint16_t* wk1 = W + static_cast<size_t>(e0 + 1) * C;
+  const uint4 w0a = __ldg(reinterpret_cast<const uint4*>(wk0 + b0));
+  const uint4 w0b = __ldg(reinterpret_cast<const uint4*>(wk0 + b1));
+  const uint4 w1a = __ldg(reinterpret_cast<const uint4*>(wk1 + b0));
+  const uint4 w1b = __ldg(reinterpret_cast<const uint4*>(wk1 + b1));
+  const uint32_t wa0[4] = {w0a.x, w0a.y, w0a.z, w0a.w};
+  const uint32_t wb0[4] = {w0b.x, w0b.y, w0b.z, w0b.w};
+  const uint32_t wa1[4] = {w1a.x, w1a.y, w1a.z, w1a.w};
+  const uint32_t wb1[4] = {w1b.x, w1b.y, w1b.z, w1b.w};
+  float wf0a[8], wf0b[8], wf1a[8], wf1b[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    wf0a[2 * i] = bf(static_cast<uint16_t>(wa0[i] & 0xffffu));
+    wf0a[2 * i + 1] = bf(static_cast<uint16_t>(wa0[i] >> 16));
+    wf0b[2 * i] = bf(static_cast<uint16_t>(wb0[i] & 0xffffu));
+    wf0b[2 * i + 1] = bf(static_cast<uint16_t>(wb0[i] >> 16));
+    wf1a[2 * i] = bf(static_cast<uint16_t>(wa1[i] & 0xffffu));
+    wf1a[2 * i + 1] = bf(static_cast<uint16_t>(wa1[i] >> 16));
+    wf1b[2 * i] = bf(static_cast<uint16_t>(wb1[i] & 0xffffu));
+    wf1b[2 * i + 1] = bf(static_cast<uint16_t>(wb1[i] >> 16));
+  }
+
+  for (int row = 0; row < rows; ++row) {
+    const uint16_t* xr = x + static_cast<size_t>(row) * C;
+    const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xr + b0));
+    const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xr + b1));
+    const uint32_t xa0[4] = {x0.x, x0.y, x0.z, x0.w};
+    const uint32_t xa1[4] = {x1.x, x1.y, x1.z, x1.w};
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float x0l = bf(static_cast<uint16_t>(xa0[i] & 0xffffu));
+      const float x0h = bf(static_cast<uint16_t>(xa0[i] >> 16));
+      const float x1l = bf(static_cast<uint16_t>(xa1[i] & 0xffffu));
+      const float x1h = bf(static_cast<uint16_t>(xa1[i] >> 16));
+      acc0 = __fadd_rn(acc0, __fmul_rn(x0l, wf0a[2 * i]));
+      acc0 = __fadd_rn(acc0, __fmul_rn(x0h, wf0a[2 * i + 1]));
+      acc0 = __fadd_rn(acc0, __fmul_rn(x1l, wf0b[2 * i]));
+      acc0 = __fadd_rn(acc0, __fmul_rn(x1h, wf0b[2 * i + 1]));
+      acc1 = __fadd_rn(acc1, __fmul_rn(x0l, wf1a[2 * i]));
+      acc1 = __fadd_rn(acc1, __fmul_rn(x0h, wf1a[2 * i + 1]));
+      acc1 = __fadd_rn(acc1, __fmul_rn(x1l, wf1b[2 * i]));
+      acc1 = __fadd_rn(acc1, __fmul_rn(x1h, wf1b[2 * i + 1]));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, o));
+      acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, o));
+    }
+    if (lane == 0) {
+      sh[row][0][w] = acc0;
+      sh[row][1][w] = acc1;
+    }
+  }
+  __syncthreads();
+  for (int idx = w; idx < rows * 2; idx += 9) {
+    const int row = idx >> 1, ew = idx & 1;
+    float v = lane < 9 ? sh[row][ew][lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) st_cg_f32(scores + static_cast<size_t>(row) * 384 + e0 + ew, 1.0f / (1.0f + expf(-v)));
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    const unsigned old = arrive_acq_rel(done, 1u);
+    is_last = (old == 191u) ? 1 : 0;
+    if (old == 191u) st_release_u32(done, 0u);
+  }
+  __syncthreads();
+  if (!is_last) return;
+
+  const int stride = pad_sentinel >= 0 ? 9 : 8;
+  for (int row = w; row < rows; row += 9) {
+    const float* rs = scores + static_cast<size_t>(row) * 384;
+    float sc[12], sel[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) {
+      const int ex = lane + (i << 5);
+      sc[i] = ld_cg_f32(rs + ex);
+      sel[i] = sc[i] + __ldg(bias + ex);
+    }
+    int my_id = 0;
+    float my_sc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float v = sel[0];
+      int id = lane;
+#pragma unroll
+      for (int i = 1; i < 12; ++i) {
+        if (sel[i] > v) { v = sel[i]; id = lane + (i << 5); }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+      }
+      const int got = __shfl_sync(0xffffffffu, id, 0);
+      const int gl = got & 31, gi = got >> 5;
+      float local_sc = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 12; ++i) if (gi == i) local_sc = sc[i];
+      const float gs = __shfl_sync(0xffffffffu, local_sc, gl);
+      if (lane == k) { my_id = got; my_sc = gs; }
+      if (gl == lane) {
+#pragma unroll
+        for (int i = 0; i < 12; ++i) if (gi == i) sel[i] = -INFINITY;
+      }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sum += __shfl_sync(0xffffffffu, my_sc, k);
+    int* rp = pick + static_cast<size_t>(row) * stride;
+    float* rw = wts + static_cast<size_t>(row) * stride;
+    if (lane < 8) {
+      float w_val = my_sc / (sum + 1e-20f) * scale;
+      int p_val = my_id;
+      if (ep_loc > 0) {
+        if (p_val >= ep_e0 && p_val < ep_e1) p_val -= ep_e0;
+        else { p_val = ep_loc; w_val = 0.0f; }
+      }
+      rp[lane] = p_val;
+      rw[lane] = w_val;
+    } else if (pad_sentinel >= 0 && lane == 8) {
+      rp[8] = ep_loc > 0 ? ep_loc : pad_sentinel;
+      rw[8] = 0.0f;
+    }
+  }
+}
+
 // Full-occupancy 16x32 4-warp intra-CTA split-K TC rowdot (C%64==0, J<=32, 22 KiB SMEM, block=128).
 extern "C" __global__ void __launch_bounds__(128) tf_ink2_rowdot_tc_small_w3(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out,

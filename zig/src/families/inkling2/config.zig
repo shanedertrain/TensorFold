@@ -44,6 +44,17 @@ pub const Why = struct {
     }
 };
 
+/// Tensor-parallel rank placement (world in {1, 2, 4, 8}, rank < world).
+pub const Tp = struct {
+    world: u32 = 1,
+    rank: u32 = 0,
+
+    pub fn validate(tp: Tp) !void {
+        if (tp.world != 1 and tp.world != 2 and tp.world != 4 and tp.world != 8) return error.UnsupportedTpWorld;
+        if (tp.rank >= tp.world) return error.BadTpRank;
+    }
+};
+
 /// One attention geometry: sliding layers read the `swa_*` keys, global layers the plain ones.
 pub const Heads = struct { q: u32, kv: u32, dim: u32 };
 
@@ -94,6 +105,20 @@ pub const Text = struct {
     /// Layer i's relative-bias extent in backward tokens.
     pub fn extent(c: *const Text, i: u32) u32 {
         return if (isGlobal(i)) c.rel_extent else c.window;
+    }
+
+    /// Sharded Text geometry for one TP rank: attention heads divided by `world` (experts stay global for routing).
+    pub fn localText(c: Text, world: u32) !Text {
+        if (world == 1) return c;
+        if (world != 2 and world != 4 and world != 8) return error.UnsupportedTpWorld;
+        if (c.local.q % world != 0 or c.local.kv % world != 0 or c.global.q % world != 0 or c.global.kv % world != 0 or c.experts % world != 0)
+            return error.UnevenTpSplit;
+        var out = c;
+        out.local.q /= world;
+        out.local.kv /= world;
+        out.global.q /= world;
+        out.global.kv /= world;
+        return out;
     }
 };
 
@@ -419,8 +444,10 @@ fn quantization(o: std.json.ObjectMap, small: bool, why: *Why) !Quant {
         }
         return .exl3_kortexa_v1;
     }
-    const ok = std.ascii.eqlIgnoreCase(method, "modelopt") and
-        std.ascii.eqlIgnoreCase(text(q, "quant_algo") orelse "", "NVFP4");
+    const ok = (std.ascii.eqlIgnoreCase(method, "modelopt") and
+        std.ascii.eqlIgnoreCase(text(q, "quant_algo") orelse "", "NVFP4")) or
+        (std.ascii.eqlIgnoreCase(method, "fp8") and
+        std.ascii.eqlIgnoreCase(text(q, "scale_fmt") orelse "", "ue8m0"));
     if (!ok) {
         why.set("quantization_config: the loader reads ModelOpt NVFP4 experts (MXFP8 layers follow from their tensors)", .{});
         return error.Quant;

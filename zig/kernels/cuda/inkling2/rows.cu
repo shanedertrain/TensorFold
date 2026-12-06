@@ -182,14 +182,14 @@ struct ConvArgs {
     int parts, x_bf16, round_in, heads, C, rows, mode;
 };
 
-template <int MN, int NQ>
+template <int MN, int NQ, int STRIDE = 512>
 __device__ __forceinline__ void mixCore(const MixArgs& a, size_t row, int n, float* sh,
                                         float (&wts)[kMaxQueries][kMaxBlocks + 1], float* rr) {
     const int C = a.C;
     float vals[MN][5], ss[MN] = {};
 #pragma unroll
     for (int k = 0; k < 5; ++k) {
-        const int c = static_cast<int>(threadIdx.x) + k * 512;
+        const int c = static_cast<int>(threadIdx.x) + k * STRIDE;
         if (c < C) {
 #pragma unroll
             for (int j = 0; j < MN; ++j) if (j < n) {
@@ -207,7 +207,7 @@ __device__ __forceinline__ void mixCore(const MixArgs& a, size_t row, int n, flo
     float dots[MN * NQ] = {};
 #pragma unroll
     for (int k = 0; k < 5; ++k) {
-        const int c = static_cast<int>(threadIdx.x) + k * 512;
+        const int c = static_cast<int>(threadIdx.x) + k * STRIDE;
         if (c < C) {
             float qv[NQ];
 #pragma unroll
@@ -237,7 +237,7 @@ __device__ __forceinline__ void mixCore(const MixArgs& a, size_t row, int n, flo
     float s[NQ] = {}, hc[NQ][5];
 #pragma unroll
     for (int k = 0; k < 5; ++k) {
-        const int c = static_cast<int>(threadIdx.x) + k * 512;
+        const int c = static_cast<int>(threadIdx.x) + k * STRIDE;
         float h[NQ] = {};
         if (c < C) {
 #pragma unroll
@@ -257,7 +257,7 @@ __device__ __forceinline__ void mixCore(const MixArgs& a, size_t row, int n, flo
         uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
 #pragma unroll
         for (int k = 0; k < 5; ++k) {
-            const int c = static_cast<int>(threadIdx.x) + k * 512;
+            const int c = static_cast<int>(threadIdx.x) + k * STRIDE;
             if (c < C) o[c] = tobf(bf(a.norm[q][c]) * (hc[q][k] * r));
         }
     }
@@ -295,6 +295,677 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_fast(const ink2f::
     else if (n == 2) { if (a.nq == 1) mixCore<2, 1>(a, row, n, sh, wts, rr); else mixCore<2, 3>(a, row, n, sh, wts, rr); }
     else if (n <= 4) { if (a.nq == 1) mixCore<4, 1>(a, row, n, sh, wts, rr); else mixCore<4, 3>(a, row, n, sh, wts, rr); }
     else { if (a.nq == 1) mixCore<5, 1>(a, row, n, sh, wts, rr); else mixCore<5, 3>(a, row, n, sh, wts, rr); }
+}
+
+// Single-read register-cached residual mix + RMSNorm for wide C<=5120, n<=7 (1024 threads, 3 KB smem).
+extern "C" __global__ void __launch_bounds__(1024) tf_ink2_mix_fast_1024(const ink2f::MixArgs a) {
+    using namespace ink2f;
+    __shared__ float sh[32 * 21], wts[kMaxQueries][kMaxBlocks + 1], rr[kMaxBlocks + 1];
+    const size_t row = blockIdx.x;
+    const int C = a.C, n = a.n_blocks + 1;
+    if (!a.query) {
+        float v[5], s[1] = {0.0f};
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int c = static_cast<int>(threadIdx.x) + k * 1024;
+            const float val = c < C ? (a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
+                                                      : static_cast<const float*>(a.partial)[row * C + c]) : 0.0f;
+            v[k] = val;
+            s[0] += val * val;
+        }
+        blockSums<1>(s, sh);
+        const float r = rsqrtf(s[0] / C + a.eps);
+        uint16_t* o = a.out + row * C;
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int c = static_cast<int>(threadIdx.x) + k * 1024;
+            if (c < C) o[c] = tobf(bf(a.norm[0][c]) * (v[k] * r));
+        }
+        return;
+    }
+    if (n == 1) { if (a.nq == 1) mixCore<1, 1, 1024>(a, row, n, sh, wts, rr); else mixCore<1, 3, 1024>(a, row, n, sh, wts, rr); }
+    else if (n == 2) { if (a.nq == 1) mixCore<2, 1, 1024>(a, row, n, sh, wts, rr); else mixCore<2, 3, 1024>(a, row, n, sh, wts, rr); }
+    else if (n <= 4) { if (a.nq == 1) mixCore<4, 1, 1024>(a, row, n, sh, wts, rr); else mixCore<4, 3, 1024>(a, row, n, sh, wts, rr); }
+    else if (n <= 6) { if (a.nq == 1) mixCore<6, 1, 1024>(a, row, n, sh, wts, rr); else mixCore<6, 3, 1024>(a, row, n, sh, wts, rr); }
+    else { if (a.nq == 1) mixCore<7, 1, 1024>(a, row, n, sh, wts, rr); else mixCore<7, 3, 1024>(a, row, n, sh, wts, rr); }
+}
+
+__device__ __forceinline__ unsigned mix_arrive_acq_rel(unsigned* p, unsigned v) {
+    unsigned old;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+__device__ __forceinline__ unsigned mix_ld_acquire_u32(const unsigned* p) {
+    unsigned r;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
+    return r;
+}
+
+// Multi-block single-read residual mix + RMSNorm for C=4608, n<=9, rows<=8 (grid=(9,rows), block=512).
+// Non-atomic per-CTA partials (4096 B/row double-buffered scratch) + parallel 16-warp reduction + NQ=1/3 specialization.
+template <int NQ>
+__device__ __forceinline__ void mixMbCore(const ink2f::MixArgs& a, void* __restrict__ scratch) {
+    using namespace ink2f;
+    constexpr int kBlocks = 9;
+    constexpr int kPartStride = 40; // 9 ss + 27 dots + 3 s + 1 pad
+    __shared__ float sh[36 * 16];
+    __shared__ float wts[NQ][kMaxBlocks + 1];
+    __shared__ float rr[kMaxBlocks + 1];
+    __shared__ float r_out[NQ];
+    __shared__ unsigned s_base;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int bx = static_cast<int>(blockIdx.x);
+    const size_t row = blockIdx.y;
+    const int C = a.C, n = a.n_blocks + 1;
+    const int c = bx * 512 + tid;
+
+    unsigned* row_u = reinterpret_cast<unsigned*>(static_cast<char*>(scratch) + row * 4096);
+    if (tid == 0) s_base = mix_ld_acquire_u32(row_u);
+    __syncthreads();
+    const unsigned base = s_base & ~63u;
+    const unsigned slot = (base >> 6) & 1u;
+    float* partials = reinterpret_cast<float*>(row_u + 4) + slot * 512;
+    float* my_p = partials + bx * kPartStride;
+
+    // Single coalesced read of all n<=9 blocks into registers
+    float vals[kMaxBlocks + 1];
+    float qv[NQ];
+    if (a.query && c < C) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) qv[q] = a.query[static_cast<size_t>(q) * C + c];
+    } else {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) qv[q] = 0.0f;
+    }
+
+    for (int j = 0; j < n; ++j) {
+        float x = 0.0f;
+        if (c < C) {
+            x = j < a.n_blocks
+                ? bf(a.blocks[j][row * C + c])
+                : (a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
+                                  : static_cast<const float*>(a.partial)[row * C + c]);
+        }
+        vals[j] = x;
+        const float ws = warpSum(x * x);
+        if (lane == 0) sh[j * 16 + warp] = ws;
+        if (a.query) {
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const float wd = warpSum(qv[q] * x);
+                if (lane == 0) sh[(9 + j * NQ + q) * 16 + warp] = wd;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Parallel reduction across 16 warps and non-atomic store to this CTA's partial row
+    if (tid < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[tid * 16 + w];
+        my_p[tid] = sum;
+    } else if (a.query && tid >= 16 && tid < 16 + n * NQ) {
+        const int idx = tid - 16;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[(9 + idx) * 16 + w];
+        my_p[9 + idx] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        mix_arrive_acq_rel(row_u, 1u);
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < static_cast<unsigned>(kBlocks)) {}
+    }
+    __syncthreads();
+
+    float h[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) h[q] = 0.0f;
+
+    if (a.query) {
+        // Reduce 9 CTAs' partials in parallel (zero atomics!)
+        if (tid < n) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + tid];
+            rr[tid] = rsqrtf(sum / C + 1e-6f);
+        } else if (tid >= 16 && tid < 16 + n * NQ) {
+            const int idx = tid - 16;
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 9 + idx];
+            sh[idx] = sum;
+        }
+        __syncthreads();
+        if (tid < NQ) {
+            const float sc = rsqrtf(static_cast<float>(C));
+            float* l = wts[tid];
+            float m = -INFINITY, t = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const float v = sh[j * NQ + tid] * rr[j] * sc;
+                l[j] = v;
+                m = fmaxf(m, v);
+            }
+            for (int j = 0; j < n; ++j) t += expf(l[j] - m);
+            for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / t;
+        }
+        __syncthreads();
+        if (c < C) {
+            for (int j = 0; j < n; ++j) {
+                const float nv = vals[j] * rr[j];
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) h[q] += wts[q][j] * nv;
+            }
+        }
+    } else {
+        if (c < C) h[0] = vals[0];
+    }
+
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const float ws = warpSum(h[q] * h[q]);
+        if (lane == 0) sh[q * 16 + warp] = ws;
+    }
+    __syncthreads();
+    if (tid < NQ) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[tid * 16 + w];
+        my_p[36 + tid] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned old2 = mix_arrive_acq_rel(row_u, 1u);
+        if (static_cast<unsigned>(old2 - base) == static_cast<unsigned>(2 * kBlocks - 1)) {
+            mix_arrive_acq_rel(row_u, 64u - static_cast<unsigned>(2 * kBlocks));
+        }
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < 64u) {}
+    }
+    __syncthreads();
+
+    if (tid < NQ) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 36 + tid];
+        r_out[tid] = rsqrtf(sum / C + a.eps);
+    }
+    __syncthreads();
+
+    if (c < C) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
+            o[c] = tobf(bf(a.norm[q][c]) * (h[q] * r_out[q]));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_mb(const ink2f::MixArgs a, void* __restrict__ scratch) {
+    if (a.nq == 1) mixMbCore<1>(a, scratch);
+    else mixMbCore<3>(a, scratch);
+}
+
+__device__ __forceinline__ float mix_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ int mix_warp_isum(int v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// Fused multi-block MLP residual mix + RMSNorm + 512-pt FWHT + INT8 quant (C=4608, n<=9, rows<=8, nq=1).
+// Each of the 9 CTAs (512 threads) already holds one exact 512-element FWHT block in registers!
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_mb_rot512(
+    const ink2f::MixArgs a, void* __restrict__ scratch,
+    const uint32_t* __restrict__ isign, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+    using namespace ink2f;
+    constexpr int kBlocks = 9;
+    constexpr int kPartStride = 40;
+    __shared__ float sh[576];
+    __shared__ float wts[kMaxBlocks + 1];
+    __shared__ float rr[kMaxBlocks + 1];
+    __shared__ float s_rout;
+    __shared__ float s_amax;
+    __shared__ unsigned s_base;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int bx = static_cast<int>(blockIdx.x);
+    const size_t row = blockIdx.y;
+    const int C = a.C, n = a.n_blocks + 1;
+    const int c = bx * 512 + tid;
+
+    unsigned* row_u = reinterpret_cast<unsigned*>(static_cast<char*>(scratch) + row * 4096);
+    if (tid == 0) s_base = mix_ld_acquire_u32(row_u);
+    __syncthreads();
+    const unsigned base = s_base & ~63u;
+    const unsigned slot = (base >> 6) & 1u;
+    float* partials = reinterpret_cast<float*>(row_u + 4) + slot * 512;
+    float* my_p = partials + bx * kPartStride;
+
+    float vals[kMaxBlocks + 1];
+    const float qv = (a.query && c < C) ? a.query[c] : 0.0f;
+
+    for (int j = 0; j < n; ++j) {
+        float x = 0.0f;
+        if (c < C) {
+            x = j < a.n_blocks
+                ? bf(a.blocks[j][row * C + c])
+                : (a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
+                                  : static_cast<const float*>(a.partial)[row * C + c]);
+        }
+        vals[j] = x;
+        const float ws = warpSum(x * x);
+        if (lane == 0) sh[j * 16 + warp] = ws;
+        if (a.query) {
+            const float wd = warpSum(qv * x);
+            if (lane == 0) sh[(9 + j) * 16 + warp] = wd;
+        }
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[tid * 16 + w];
+        my_p[tid] = sum;
+    } else if (a.query && tid >= 16 && tid < 16 + n) {
+        const int idx = tid - 16;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[(9 + idx) * 16 + w];
+        my_p[9 + idx] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        mix_arrive_acq_rel(row_u, 1u);
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < static_cast<unsigned>(kBlocks)) {}
+    }
+    __syncthreads();
+
+    float h = 0.0f;
+    if (a.query) {
+        if (tid < n) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + tid];
+            rr[tid] = rsqrtf(sum / C + 1e-6f);
+        } else if (tid >= 16 && tid < 16 + n) {
+            const int idx = tid - 16;
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 9 + idx];
+            sh[idx] = sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float sc = rsqrtf(static_cast<float>(C));
+            float m = -INFINITY, t = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const float v = sh[j] * rr[j] * sc;
+                wts[j] = v;
+                m = fmaxf(m, v);
+            }
+            for (int j = 0; j < n; ++j) t += expf(wts[j] - m);
+            for (int j = 0; j < n; ++j) wts[j] = expf(wts[j] - m) / t;
+        }
+        __syncthreads();
+        if (c < C) {
+            for (int j = 0; j < n; ++j) h += wts[j] * (vals[j] * rr[j]);
+        }
+    } else {
+        if (c < C) h = vals[0];
+    }
+
+    const float ws = warpSum(h * h);
+    if (lane == 0) sh[warp] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[w];
+        my_p[36] = sum;
+        if (bx == 0) xsum[row] = 0;
+        mix_arrive_acq_rel(row_u, 1u);
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < static_cast<unsigned>(2 * kBlocks)) {}
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 36];
+        s_rout = rsqrtf(sum / C + a.eps);
+    }
+    __syncthreads();
+
+    // Write BF16 normalized output (for router) and keep exact BF16-rounded value for FWHT-512
+    float y = 0.0f;
+    if (c < C) {
+        const uint16_t bfu = tobf(bf(a.norm[0][c]) * (h * s_rout));
+        a.out[row * C + c] = bfu;
+        y = bf(bfu);
+        if (isign) {
+            const uint32_t word = __ldg(isign + (c >> 5));
+            if ((word >> (c & 31)) & 1u) y = -y;
+        }
+    }
+
+    // 512-point FWHT across this CTA (stages 1..16 via warp shfl, stages 32..256 via sh[512])
+#pragma unroll
+    for (int st = 1; st < 32; st <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, y, st);
+        y = (lane & st) ? __fsub_rn(o, y) : __fadd_rn(y, o);
+    }
+#pragma unroll
+    for (int st = 32; st < 512; st <<= 1) {
+        sh[tid] = y;
+        __syncthreads();
+        const float o = sh[tid ^ st];
+        __syncthreads();
+        y = (tid & st) ? __fsub_rn(o, y) : __fadd_rn(y, o);
+    }
+
+    // CTA absmax -> my_p[39] -> Barrier 3 (advances counter by 64)
+    const float ay = fabsf(y);
+    const float wm = mix_warp_max(ay == ay ? ay : __int_as_float(0x7F800000));
+    if (lane == 0) sh[warp] = wm;
+    __syncthreads();
+    if (tid == 0) {
+        float cm = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) cm = fmaxf(cm, sh[w]);
+        my_p[39] = cm;
+        const unsigned old3 = mix_arrive_acq_rel(row_u, 1u);
+        if (static_cast<unsigned>(old3 - base) == static_cast<unsigned>(3 * kBlocks - 1)) {
+            mix_arrive_acq_rel(row_u, 64u - static_cast<unsigned>(3 * kBlocks));
+        }
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < 64u) {}
+        float gm = 0.0f;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) gm = fmaxf(gm, partials[b * kPartStride + 39]);
+        s_amax = gm;
+        if (bx == 0) xamax[row] = (gm == __int_as_float(0x7F800000)) ? __int_as_float(0x7FFFFFFF) : gm;
+    }
+    __syncthreads();
+
+    const float amax = s_amax;
+    const bool bad = (amax == __int_as_float(0x7F800000));
+    const float inv = (amax > 0.0f && !bad) ? __fdiv_rn(127.0f, amax) : 0.0f;
+    const float yq = bad ? 0.0f : y;
+    const uint32_t qb = __float_as_uint(__fadd_rn(__fmul_rn(yq, inv), 12582912.0f));
+    const int8_t qi = static_cast<int8_t>(qb & 255u);
+    if (c < ldq) xq[row * ldq + c] = qi;
+
+    const int wis = mix_warp_isum(static_cast<int>(qi));
+    if (lane == 0) sh[warp] = __int_as_float(wis);
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot += __float_as_int(sh[w]);
+        atomicAdd(xsum + row, tot);
+    }
+}
+
+// Fused post-attn static causal conv (mode 1) + optional boundary copy + mix_mb_rot512.
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_conv_mix_mb_rot512(
+    const ink2f::MixArgs a, void* __restrict__ scratch,
+    const uint32_t* __restrict__ isign, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum,
+    const uint16_t* __restrict__ conv_x, const float* __restrict__ conv_state_in, float* __restrict__ conv_state_out,
+    const uint16_t* __restrict__ conv_w, const uint16_t* __restrict__ base_in, uint16_t* __restrict__ copy_dst,
+    float* __restrict__ resid_out, const int4* __restrict__ segs, float* __restrict__ hist,
+    long long state_stride, int multi_row_stream, int mode2) {
+    using namespace ink2f;
+    constexpr int kBlocks = 9;
+    constexpr int kPartStride = 40;
+    __shared__ float sh[576];
+    __shared__ float wts[kMaxBlocks + 1];
+    __shared__ float rr[kMaxBlocks + 1];
+    __shared__ float s_rout;
+    __shared__ float s_amax;
+    __shared__ unsigned s_base;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int bx = static_cast<int>(blockIdx.x);
+    const size_t row = blockIdx.y;
+    const int C = a.C, n = a.n_blocks + 1;
+    const int c = bx * 512 + tid;
+
+    // Fused static causal conv (mode 1) + optional block-boundary copy on channel c
+    float res_c = 0.0f;
+    uint16_t b_raw_c = 0u;
+    if (c < C) {
+        const int4 sg = (!multi_row_stream && segs) ? segs[row] : make_int4(static_cast<int>(row), 1, 0, 0);
+        const float* st_in = conv_state_in + static_cast<long long>(sg.z) * state_stride;
+        float* st_out = conv_state_out + static_cast<long long>(sg.z) * state_stride;
+        const size_t at = row * C + c;
+        if (!mode2) {
+            b_raw_c = base_in ? base_in[at] : 0u;
+            if (copy_dst) copy_dst[at] = b_raw_c;
+        }
+        const float xv = bf(conv_x[at]);
+        if (hist) hist[at] = xv;
+        float h0, h1, h2;
+        if (multi_row_stream) {
+            h0 = (row >= 3) ? bf(conv_x[(row - 3) * C + c]) : st_in[row * C + c];
+            h1 = (row >= 2) ? bf(conv_x[(row - 2) * C + c]) : st_in[(1 + row) * C + c];
+            h2 = (row >= 1) ? bf(conv_x[(row - 1) * C + c]) : st_in[(2 + row) * C + c];
+        } else {
+            h0 = st_in[c];
+            h1 = st_in[C + c];
+            h2 = st_in[2 * C + c];
+        }
+        const uint2 ww = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<size_t>(c) * 4));
+        const float w0 = bf(static_cast<uint16_t>(ww.x & 0xffffu));
+        const float w1 = bf(static_cast<uint16_t>(ww.x >> 16));
+        const float w2 = bf(static_cast<uint16_t>(ww.y & 0xffffu));
+        const float w3 = bf(static_cast<uint16_t>(ww.y >> 16));
+        float y = w0 * h0 + w1 * h1;
+        y += w2 * h2;
+        y += w3 * xv;
+        y = (y + xv) / 2.2360679774997896f;
+        if (mode2) {
+            const uint16_t p_bf = tobf(resid_out[at] + bf(tobf(y)));
+            if (copy_dst) copy_dst[at] = p_bf;
+            res_c = bf(p_bf);
+        } else {
+            const float bv = copy_dst ? 0.0f : bf(b_raw_c);
+            res_c = bv + bf(tobf(y));
+            resid_out[at] = res_c;
+        }
+        if (!multi_row_stream || row + 1 == static_cast<size_t>(gridDim.y)) {
+            st_out[c] = h1;
+            st_out[C + c] = h2;
+            st_out[2 * C + c] = xv;
+        }
+    }
+
+    unsigned* row_u = reinterpret_cast<unsigned*>(static_cast<char*>(scratch) + row * 4096);
+    if (tid == 0) s_base = mix_ld_acquire_u32(row_u);
+    __syncthreads();
+    const unsigned base = s_base & ~63u;
+    const unsigned slot = (base >> 6) & 1u;
+    float* partials = reinterpret_cast<float*>(row_u + 4) + slot * 512;
+    float* my_p = partials + bx * kPartStride;
+
+    float vals[kMaxBlocks + 1];
+    const float qv = (a.query && c < C) ? a.query[c] : 0.0f;
+
+    for (int j = 0; j < n; ++j) {
+        float x = 0.0f;
+        if (c < C) {
+            if (j < a.n_blocks) {
+                x = (!mode2 && copy_dst && j == a.n_blocks - 1) ? bf(b_raw_c) : bf(a.blocks[j][row * C + c]);
+            } else {
+                x = res_c;
+            }
+        }
+        vals[j] = x;
+        const float ws = warpSum(x * x);
+        if (lane == 0) sh[j * 16 + warp] = ws;
+        if (a.query) {
+            const float wd = warpSum(qv * x);
+            if (lane == 0) sh[(9 + j) * 16 + warp] = wd;
+        }
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[tid * 16 + w];
+        my_p[tid] = sum;
+    } else if (a.query && tid >= 16 && tid < 16 + n) {
+        const int idx = tid - 16;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[(9 + idx) * 16 + w];
+        my_p[9 + idx] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        mix_arrive_acq_rel(row_u, 1u);
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < static_cast<unsigned>(kBlocks)) {}
+    }
+    __syncthreads();
+
+    float h = 0.0f;
+    if (a.query) {
+        if (tid < n) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + tid];
+            rr[tid] = rsqrtf(sum / C + 1e-6f);
+        } else if (tid >= 16 && tid < 16 + n) {
+            const int idx = tid - 16;
+            float sum = 0.0f;
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 9 + idx];
+            sh[idx] = sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float sc = rsqrtf(static_cast<float>(C));
+            float m = -INFINITY, t = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const float v = sh[j] * rr[j] * sc;
+                wts[j] = v;
+                m = fmaxf(m, v);
+            }
+            for (int j = 0; j < n; ++j) t += expf(wts[j] - m);
+            for (int j = 0; j < n; ++j) wts[j] = expf(wts[j] - m) / t;
+        }
+        __syncthreads();
+        if (c < C) {
+            for (int j = 0; j < n; ++j) h += wts[j] * (vals[j] * rr[j]);
+        }
+    } else {
+        if (c < C) h = vals[0];
+    }
+
+    const float ws = warpSum(h * h);
+    if (lane == 0) sh[warp] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) sum += sh[w];
+        my_p[36] = sum;
+        if (bx == 0) xsum[row] = 0;
+        mix_arrive_acq_rel(row_u, 1u);
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < static_cast<unsigned>(2 * kBlocks)) {}
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) sum += partials[b * kPartStride + 36];
+        s_rout = rsqrtf(sum / C + a.eps);
+    }
+    __syncthreads();
+
+    // Write BF16 normalized output (for router) and keep exact BF16-rounded value for FWHT-512
+    float y = 0.0f;
+    if (c < C) {
+        const uint16_t bfu = tobf(bf(a.norm[0][c]) * (h * s_rout));
+        a.out[row * C + c] = bfu;
+        y = bf(bfu);
+        if (isign) {
+            const uint32_t word = __ldg(isign + (c >> 5));
+            if ((word >> (c & 31)) & 1u) y = -y;
+        }
+    }
+
+    // 512-point FWHT across this CTA (stages 1..16 via warp shfl, stages 32..256 via sh[512])
+#pragma unroll
+    for (int st = 1; st < 32; st <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, y, st);
+        y = (lane & st) ? __fsub_rn(o, y) : __fadd_rn(y, o);
+    }
+#pragma unroll
+    for (int st = 32; st < 512; st <<= 1) {
+        sh[tid] = y;
+        __syncthreads();
+        const float o = sh[tid ^ st];
+        __syncthreads();
+        y = (tid & st) ? __fsub_rn(o, y) : __fadd_rn(y, o);
+    }
+
+    // CTA absmax -> my_p[39] -> Barrier 3 (advances counter by 64)
+    const float ay = fabsf(y);
+    const float wm = mix_warp_max(ay == ay ? ay : __int_as_float(0x7F800000));
+    if (lane == 0) sh[warp] = wm;
+    __syncthreads();
+    if (tid == 0) {
+        float cm = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) cm = fmaxf(cm, sh[w]);
+        my_p[39] = cm;
+        const unsigned old3 = mix_arrive_acq_rel(row_u, 1u);
+        if (static_cast<unsigned>(old3 - base) == static_cast<unsigned>(3 * kBlocks - 1)) {
+            mix_arrive_acq_rel(row_u, 64u - static_cast<unsigned>(3 * kBlocks));
+        }
+        while (static_cast<unsigned>(mix_ld_acquire_u32(row_u) - base) < 64u) {}
+        float gm = 0.0f;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) gm = fmaxf(gm, partials[b * kPartStride + 39]);
+        s_amax = gm;
+        if (bx == 0) xamax[row] = (gm == __int_as_float(0x7F800000)) ? __int_as_float(0x7FFFFFFF) : gm;
+    }
+    __syncthreads();
+
+    const float amax = s_amax;
+    const bool bad = (amax == __int_as_float(0x7F800000));
+    const float inv = (amax > 0.0f && !bad) ? __fdiv_rn(127.0f, amax) : 0.0f;
+    const float yq = bad ? 0.0f : y;
+    const uint32_t qb = __float_as_uint(__fadd_rn(__fmul_rn(yq, inv), 12582912.0f));
+    const int8_t qi = static_cast<int8_t>(qb & 255u);
+    if (c < ldq) xq[row * ldq + c] = qi;
+
+    const int wis = mix_warp_isum(static_cast<int>(qi));
+    if (lane == 0) sh[warp] = __int_as_float(wis);
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot += __float_as_int(sh[w]);
+        atomicAdd(xsum + row, tot);
+    }
 }
 
 // 1-warp-per-(row, out) uint4 rowdot: full GPU saturation (1u/8u/16u), fused act==2 BF16 round, bit-exact.

@@ -518,6 +518,7 @@ pub const rot_spread_bytes = decode_rows * rot_spread_words * 4;
 /// Spread producer (one CTA per Hadamard block) values per thread for `rows` rows of D at `rot_in`.
 pub fn rotSpread(rot_in: u32, d: u32, rows: u32) ?u32 {
     if (rows == 0 or rows > decode_rows or d % rot_in != 0 or d / rot_in > 32) return null;
+    if (rows * (d / rot_in) > 96) return null;
     if (rot_in == 2048 and d >= 6144) return 8;
     if (rot_in == 512 and (d >= 16384 or (d >= 8192 and rows <= 8))) return 8;
     return null;

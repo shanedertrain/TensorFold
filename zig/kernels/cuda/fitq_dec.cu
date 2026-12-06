@@ -76,6 +76,20 @@ TF_FITQ_DEC64(t2, SyAv4f4) TF_FITQ_DEC64(t2p5, SyAvT2p5) TF_FITQ_DEC64(t3, SyAvT
 TF_FITQ_DEC64(t3p5, Fq10T3p5) TF_FITQ_DEC64(t4, Fq10T4) TF_FITQ_DEC64(t5, Fq10T5)
 TF_FITQ_DEC64(t6, Fq10T6) TF_FITQ_DEC64(plain8, T8)
 
+// 16-row-slice plain8/t6 decode for 17..64 rows (16-row slices, 8 warps/CTA).
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_plain8_q16w8(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::gdec_q16_body<tf_fitq::T8Pipe, tf_fitq::V_FULL, 8>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_plain8_q16w8_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::gdec_q16_body<tf_fitq::T8Pipe, tf_fitq::V_ACC, 8>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_t6_q16w8(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::gdec_q16_body<tf_fitq::Fq10T6P, tf_fitq::V_FULL, 8>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tf_fitq_dec_t6_q16w8_sums(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::gdec_q16_body<tf_fitq::Fq10T6P, tf_fitq::V_ACC, 8>(segs, nseg, rows);
+}
+
 // 33..64 rows with each weight tile read once (fitq_dec64.cuh).
 #define TF_FITQ_DEC64P(NAME, DEC)                                                                                      \
     extern "C" __global__ void __launch_bounds__(128, 3) tf_fitq_dec_##NAME##_8p(const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) { \

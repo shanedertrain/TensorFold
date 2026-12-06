@@ -5,11 +5,17 @@ const env = @import("environment.zig");
 pub const rules = [_]env.Rule{
     .{ .name = "TF_FITQ_LLAMA_FUSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables fused norm/SwiGLU FITQ producers in Llama/Nanbeige)" },
     .{ .name = "TF_INKLING2_DECODE_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs in Inkling-2-Mini)" },
+    .{ .name = "TF_INKLING2_TP_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs under TP)" },
+    .{ .name = "TF_INKLING2_TP_MAILBOX", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables direct P2P mailbox all-reduce under TP)" },
     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .cuda, .kind = .u32, .only = &.{ 512, 1024, 2048 }, .forms = "512, 1024 or 2048 (default auto: 512 on <= 32 GiB GPUs, 2048 above 32 GiB)" },
     .{ .name = "TF_DENSE_DECODE_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs in cuda_dense)" },
     .{ .name = "TF_DENSE_FAST_ATTN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses legacy 8-segment chunk/merge decode attention in cuda_dense)" },
     .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses scalar bit-exact QSA indexer scores instead of BF16 tensor cores)" },
     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses strict bit-exact v4_2w GDN chunk scan instead of shared-K-head khead_v8_k2)" },
+    .{ .name = "TF_HC_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (hill-climb E01; default 128, 0 = stock rowdot_tiles for every 32+ row call)" },
+    .{ .name = "TF_HC_CONV_SPLIT", .scope = .cuda, .kind = .u32, .forms = "1, 2, 3, 4, 6 or 9 (hill-climb E02; default 1 = stock 288-thread conv_static_p5 blocks)" },
+    .{ .name = "TF_HC_D64_SPLIT", .scope = .cuda, .kind = .u32, .forms = "K splits (hill-climb E03; default 0 = stock unsplit 33..64-row halves decode)" },
+    .{ .name = "TF_HC_DEC_Q16W8", .scope = .cuda, .kind = .u32, .forms = "0 or 1 (hill-climb; default 1 = 16-row-slice q16w8 decode; 0 = stock 17..64-row plain8/t6 decode)" },
     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
 };
 

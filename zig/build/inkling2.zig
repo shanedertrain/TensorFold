@@ -3,10 +3,18 @@ const std = @import("std");
 
 /// The Inkling 2 CUDA family over the runtime, the core and the lane core.
 pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module) *std.Build.Module {
+    const tp_mod = @import("tp.zig").moduleWith(b, target, optimize, cuda, @import("tp.zig").verbsModule(b, target, optimize));
+    return moduleOver(b, target, optimize, cuda, core, lanes, tp_mod, @import("tp.zig").mailboxModule(b));
+}
+
+pub fn moduleOver(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, tp_mod: *std.Build.Module, tp_kernel: *std.Build.Module) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/inkling2.zig"), .target = target, .optimize = optimize, .link_libc = true });
     m.addImport("cuda", cuda);
     m.addImport("core", core);
     m.addImport("lanes", lanes);
+    m.addImport("fitq_split", @import("cuda_engines.zig").fitqSplitModule(b, target, optimize, cuda, core));
+    m.addImport("tp", tp_mod);
+    m.addImport("tp_kernel", tp_kernel);
     return m;
 }
 

@@ -35,6 +35,10 @@ pub fn decodeGraphOn() bool {
     return env.read(bool, "TF_INKLING2_DECODE_GRAPH", true) catch true;
 }
 
+pub fn tpGraphOn() bool {
+    return env.read(bool, "TF_INKLING2_TP_GRAPH", true) catch true;
+}
+
 pub fn p3OptOn() bool {
     return true;
 }
@@ -73,8 +77,8 @@ pub const Kernels = struct {
         return k.draft != null or k.dflash2 != null;
     }
 
-    pub fn captureTap(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usize, channel: usize, h: usize) !void {
-        if (k.draft) |*dk| return @import("dspark_ops.zig").miniTap(dk, s, src, dst, rows, channel, h);
+    pub fn captureTap(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usize, channel: usize, taps_n: usize, h: usize) !void {
+        if (k.draft) |*dk| return @import("dspark_ops.zig").tapN(dk, s, src, dst, rows, channel, taps_n, h);
         if (k.dflash2) |*dfk| return dflash2_ops.miniTap(dfk, s, src, dst, rows, channel, h);
         return error.DSparkKernelsMissing;
     }
@@ -134,7 +138,7 @@ const Scratch = struct {
     t: u64, q_raw: u64, rel_raw: u64, sink: u64, gate: u64,
     k_raw: u64, v_raw: u64, k_conv: u64, v_conv: u64, k_dynamic: u64, v_dynamic: u64,
     q_prepared: u64, rel_prepared: u64, rel_table: u64, part_o: u64, part_ml: u64,
-    attn_heads: u64, attn_out: u64, route_scores: u64, route_pick: u64, route_weights: u64, router_done: u64,
+    attn_heads: u64, attn_out: u64, route_scores: u64, route_pick: u64, route_weights: u64, router_done: u64, mix_scratch: u64,
     moe_out: u64, moe_scratch: u64, hidden: u64, logits: u64,
     taps: u64 = 0, // allocated only when a DSpark drafter attaches
 };
@@ -163,6 +167,9 @@ pub const Model = struct {
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
     w: *const weights_.Weights,
+    tp: ?*const cuda.tp_group.Group = null,
+    tp_sync: ?*@import("tp_sync.zig").Sync = null,
+    tp_leader: bool = false,
     context: usize,
     prompt_rows: usize = prompt_rows,
     kv_int8: bool = false,
@@ -194,6 +201,7 @@ pub const Model = struct {
 
     /// Allocates slots until `n` exist (contiguous pool when `n > 1` so multi-stream attention/conv address by stride).
     pub fn addSlots(m: *Model, s: cuda.Stream, n: usize) !void {
+        if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendAddSlots(s, n);
         return loop_slots.addSlots(m, s, n);
     }
 
@@ -354,6 +362,7 @@ pub const Model = struct {
         const o_route_pick = take(&off, rows * c.experts * 4);
         const o_route_weights = take(&off, rows * c.experts * 4);
         const o_router_done = take(&off, 256);
+        const o_mix_scratch = take(&off, 32768);
         const o_moe_out = take(&off, rows * h * 2);
         const o_moe_scratch = if (w.fitq != null) 0 else take(&off, try modelopt.scratchBytes(rows, c.topk, h, c.expert_inter));
         const o_hidden = take(&off, rows * h * 2);
@@ -375,23 +384,29 @@ pub const Model = struct {
             .rel_table = base + o_rel_table, .part_o = base + o_part_o, .part_ml = base + o_part_ml,
             .attn_heads = base + o_attn_heads, .attn_out = base + o_attn_out,
             .route_scores = base + o_route_scores, .route_pick = base + o_route_pick,
-            .route_weights = base + o_route_weights, .router_done = base + o_router_done,
+            .route_weights = base + o_route_weights, .router_done = base + o_router_done, .mix_scratch = base + o_mix_scratch,
             .moe_out = base + o_moe_out, .moe_scratch = if (w.fitq != null) 0 else base + o_moe_scratch,
             .hidden = base + o_hidden, .logits = base + o_logits,
         };
         try m.zeros(s, m.s.router_done, 256);
+        try m.zeros(s, m.s.mix_scratch, 32768);
         for (0..ops.max_blocks) |i| m.s.blocks[i] = base + o_blocks[i];
         if (w.fitq) |*fw| {
-            m.fitq = try loop_fitq.Scratch.init(gpa, d, &k.fitq.?.fitq, fw, &c, .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .gate = m.s.gate, .attn_out = m.s.attn_out }, @intCast(rows), round_rows);
+            m.fitq = try loop_fitq.Scratch.initTp(gpa, d, &k.fitq.?.fitq, fw, &c, .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .gate = m.s.gate, .attn_out = m.s.attn_out }, @intCast(rows), round_rows, w.tp);
         }
         errdefer if (m.fitq) |*fs| fs.deinit();
         try m.addSlots(s, 1);
         return m;
     }
 
+    pub fn tapSlice(m: *const Model) []const u32 {
+        return if (m.w.c.mtp) |*mtp| mtp.taps[0..mtp.taps_n] else &dspark.taps;
+    }
+
     pub fn prepareTaps(m: *Model) !void {
         if (m.taps_buf == null) {
-            m.taps_buf = try cuda.DeviceBuffer.alloc(m.d, m.prompt_rows * dspark.taps.len * m.w.c.text.hidden * 2);
+            const tn = m.tapSlice().len;
+            m.taps_buf = try cuda.DeviceBuffer.alloc(m.d, m.prompt_rows * tn * m.w.c.text.hidden * 2);
         }
         m.s.taps = m.taps_buf.?.ptr;
     }
@@ -427,12 +442,14 @@ pub const Model = struct {
     }
 
     pub fn reset(m: *const Model, s: cuda.Stream) !void {
+        if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendReset(s, m.slot);
         try m.zeros(s, m.slotBase() + m.layout.at(0).conv_offset, m.layout.bytes - m.layout.at(0).conv_offset);
     }
 
     pub fn rewind(m: *const Model, k: *const Kernels, s: cuda.Stream, kept: usize) !void {
         if (kept > window_rows) return error.WindowTooWide;
         if (!m.recorded[m.slot]) return error.RewindOfAnotherSlot;
+        if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendRewind(s, m.slot, kept);
         const slot = &m.slots[m.slot];
         if (m.recorded_round[m.slot]) {
             try ops.rewind(&k.glue, s, slot.round_sites.?.ptr, m.w.p.n_visits * 4, m.w.c.text.hidden, slot.backup.ptr, m.round_hist.?.ptr, 0, m.recorded_row0[m.slot], kept);
@@ -461,6 +478,7 @@ pub const Model = struct {
         if (rows == 0 or rows > m.prompt_rows or p0 + rows > m.context or (!record and heads > window_rows) or head0 + heads > rows) return error.BadLoopRows;
         if (record and rows > window_rows) return error.WindowTooWide;
         for (tokens) |token| if (token >= c.vocab) return error.InvalidToken;
+        if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendForward(s, m.slot, tokens, p0, head0, heads, record);
         const loop_opt = loopOptOn();
         const longctx_opt = loop_opt and longctxOptOn();
         const hoist_tiles = loop_opt and (c.global.q / c.global.kv) == (c.local.q / c.local.kv);
@@ -482,7 +500,7 @@ pub const Model = struct {
         const p5_opt = p3_opt and p4OptOn() and p5OptOn();
         const max_pos = p0 + rows - 1;
         const decode_global = (rows == 1 or (p5_opt and rows <= window_rows)) and (if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
-        if (decodeGraphOn() and hoist_tiles and rows <= window_rows) {
+        if ((decodeGraphOn() and (m.tp == null or tpGraphOn())) and hoist_tiles and rows <= window_rows) {
             try m.graphs.begin(m.gpa, if (rows == 1) .decode else .window);
             for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
             if (try m.graphs.run(s, step)) return;
@@ -502,6 +520,7 @@ pub const Model = struct {
             return m.forward(k, s, batch[0].tokens, batch[0].p0, 0, batch[0].tokens.len, false);
         }
         if (m.slot_pool == null) return error.BadLoopCache;
+        if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendForwardBatch(s, batch);
         const c = m.w.c.text;
         const group = c.local.q / c.local.kv;
         if ((c.global.q / c.global.kv) != group) return error.BadLoopRows;
@@ -535,7 +554,7 @@ pub const Model = struct {
         const p3_opt = loop_opt and p3OptOn();
         const p5_opt = p3_opt and p4OptOn() and p5OptOn();
         const decode_global = (rows == batch.len) and (if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
-        if (decodeGraphOn()) {
+        if ((decodeGraphOn() and (m.tp == null or tpGraphOn()))) {
             try m.graphs.begin(m.gpa, .batch);
             for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
             if (try m.graphs.run(s, step)) return;
@@ -550,9 +569,24 @@ pub const Model = struct {
 
     pub const Saved = loop_snapshot.Saved;
     pub fn snapshotBytes(m: *const Model, at: usize) u64 { return loop_snapshot.snapshotBytes(m, at); }
-    pub fn save(m: *const Model, s: cuda.Stream, at: u32) !*Saved { return loop_snapshot.save(m, s, at); }
-    pub fn restore(m: *const Model, s: cuda.Stream, saved: *const Saved) !void { return loop_snapshot.restore(m, s, saved); }
-    pub fn drop(m: *const Model, s: cuda.Stream, saved: *Saved) void { loop_snapshot.drop(m, s, saved); }
+    pub fn save(m: *const Model, s: cuda.Stream, at: u32) !*Saved {
+        const saved = try loop_snapshot.save(m, s, at);
+        if (m.tp_leader) if (m.tp_sync) |sy| {
+            errdefer loop_snapshot.drop(m, s, saved);
+            const id = sy.nextSnapId();
+            try sy.sendSnapSave(s, m.slot, at, id);
+            saved.tp_id = id;
+        };
+        return saved;
+    }
+    pub fn restore(m: *const Model, s: cuda.Stream, saved: *const Saved) !void {
+        if (m.tp_leader) if (m.tp_sync) |sy| if (saved.tp_id != 0) try sy.sendSnapRestore(s, m.slot, saved.tp_id);
+        return loop_snapshot.restore(m, s, saved);
+    }
+    pub fn drop(m: *const Model, s: cuda.Stream, saved: *Saved) void {
+        if (m.tp_leader) if (m.tp_sync) |sy| if (saved.tp_id != 0) sy.sendSnapDrop(s, saved.tp_id);
+        loop_snapshot.drop(m, s, saved);
+    }
 };
 
 test "inkling2 globalStrideBucket rounds to coarse power-of-two buckets clamped to capacity" {

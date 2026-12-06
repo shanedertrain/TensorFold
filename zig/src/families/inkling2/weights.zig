@@ -172,8 +172,10 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
     w.norm = try l.tensor(ck, "model.llm.norm.weight", .{}, .bf16, &.{h});
     w.unembed = try l.tensor(ck, "model.llm.unembed.weight", .{}, .bf16, &.{ c.text.vocab, h });
     w.output_query = try l.tensor(ck, "model.llm.attn_res.output_query", .{}, .f32, &.{h});
-    w.cross_qm = try l.tensor(ck, "model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 2 * (c.text.loop.?.core_end - c.text.loop.?.core_start), h });
-    w.cross_kv = try l.tensor(ck, "model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 2 * (c.text.loop.?.core_end - c.text.loop.?.core_start), h });
+    if (c.text.loop) |lp| {
+        w.cross_qm = try l.tensor(ck, "model.llm.middle_cycle_cross_pass_queries", .{}, .f32, &.{ 2 * (lp.core_end - lp.core_start), h });
+        w.cross_kv = try l.tensor(ck, "model.llm.middle_cycle_cross_pass_kv_queries", .{}, .f32, &.{ 2 * (lp.core_end - lp.core_start), h });
+    }
 
     for (w.layers, 0..) |*layer, k| {
         const i: u32 = @intCast(k);
@@ -189,9 +191,21 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
         } else {
             w.attn_queries[k] = try l.tensor(ck, "model.llm.attn_res.attn_queries.{d}", .{i - 1}, .f32, &.{h});
         }
+        const tp: config.Tp = if (@hasField(@TypeOf(l.*), "tp")) l.tp else .{};
+        const q_loc: usize = @as(usize, hd.q) / tp.world;
+        const kv_loc: usize = @as(usize, hd.kv) / tp.world;
+        const kv_w_loc: usize = kv_loc * hd.dim;
         const A = struct {
             fn put(loader: anytype, checkpoint: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dims: []const usize) !u64 {
                 return loader.tensor(checkpoint, fmt, args, .bf16, dims);
+            }
+            fn putRows(loader: anytype, checkpoint: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dims: []const usize, r0: usize, r1: usize) !u64 {
+                if (@hasDecl(@TypeOf(loader.*), "tensorRows")) return loader.tensorRows(checkpoint, fmt, args, .bf16, dims, r0, r1);
+                return loader.tensor(checkpoint, fmt, args, .bf16, dims);
+            }
+            fn putCols2d(loader: anytype, checkpoint: *core.Checkpoint, comptime fmt: []const u8, args: anytype, rows_n: usize, cols_n: usize, c0: usize, c1: usize) !u64 {
+                if (@hasDecl(@TypeOf(loader.*), "tensorCols2d")) return loader.tensorCols2d(checkpoint, fmt, args, .bf16, rows_n, cols_n, c0, c1);
+                return loader.tensor(checkpoint, fmt, args, .bf16, &.{ rows_n, cols_n });
             }
         };
         layer.attn = .{
@@ -201,9 +215,9 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
             .wr = try A.put(l, ck, "model.llm.layers.{d}.attn.wr_du.weight", L, &.{ @as(usize, hd.q) * c.text.d_rel, h }),
             .wo = try A.put(l, ck, "model.llm.layers.{d}.attn.wo_ud.weight", L, &.{ h, q }),
             .gate = try A.put(l, ck, "model.llm.layers.{d}.attn.gate_attn.weight", L, &.{ q, h }),
-            .sink = try A.put(l, ck, "model.llm.layers.{d}.attn.attn_sink_proj.weight", L, &.{ hd.q, h }),
-            .q_scale = try A.put(l, ck, "model.llm.layers.{d}.attn.q_l2_clip.scale", L, &.{ hd.q, hd.dim }),
-            .rel_scale = try A.put(l, ck, "model.llm.layers.{d}.attn.rel_l2_clip.scale", L, &.{ hd.q, c.text.d_rel }),
+            .sink = try A.putRows(l, ck, "model.llm.layers.{d}.attn.attn_sink_proj.weight", L, &.{ hd.q, h }, tp.rank * q_loc, (tp.rank + 1) * q_loc),
+            .q_scale = try A.putRows(l, ck, "model.llm.layers.{d}.attn.q_l2_clip.scale", L, &.{ hd.q, hd.dim }, tp.rank * q_loc, (tp.rank + 1) * q_loc),
+            .rel_scale = try A.putRows(l, ck, "model.llm.layers.{d}.attn.rel_l2_clip.scale", L, &.{ hd.q, c.text.d_rel }, tp.rank * q_loc, (tp.rank + 1) * q_loc),
             .rel_proj = try A.put(l, ck, "model.llm.layers.{d}.attn.rel_logits_proj.proj", L, &.{ c.text.d_rel, c.text.extent(i) }),
             .k_conv = undefined,
             .v_conv = undefined,
@@ -211,12 +225,13 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
         };
         inline for ([2][]const u8{ "k", "v" }, 0..) |kind, j| {
             const conv = if (config.isGlobal(i))
-                try A.put(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.static_w", L, &.{ config.conv_taps, kv })
+                try A.putCols2d(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.static_w", L, config.conv_taps, kv, tp.rank * kv_w_loc, (tp.rank + 1) * kv_w_loc)
             else
-                try A.put(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.weight", L, &.{ kv, 1, config.conv_taps });
+                try A.putRows(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.weight", L, &.{ kv, 1, config.conv_taps }, tp.rank * kv_w_loc, (tp.rank + 1) * kv_w_loc);
             if (j == 0) layer.attn.k_conv = conv else layer.attn.v_conv = conv;
             if (config.isGlobal(i)) {
-                const dyn = try A.put(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.weight_proj", L, &.{ @as(usize, hd.kv) * config.conv_taps, h });
+                const dyn_loc: usize = kv_loc * config.conv_taps;
+                const dyn = try A.putRows(l, ck, "model.llm.layers.{d}.attn." ++ kind ++ "_sconv.weight_proj", L, &.{ @as(usize, hd.kv) * config.conv_taps, h }, tp.rank * dyn_loc, (tp.rank + 1) * dyn_loc);
                 if (j == 0) layer.attn.k_dynamic = dyn else layer.attn.v_dynamic = dyn;
             }
             const norm = if (config.isGlobal(i))
@@ -238,8 +253,9 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
         layer.router_bias = try l.tensor(ck, "model.llm.layers.{d}.mlp.gate.bias", L, .f32, &.{c.text.experts});
         try l.experts(ck, c, p, i, layer);
         @memset(&layer.controllers, .{ .down = 0, .forget = 0, .gain = 0 });
-        const lp = c.text.loop.?;
-        if (i >= lp.core_start and i < lp.core_end) try controllers(l, ck, &c.text, i, lp.gate_rank, &layer.controllers);
+        if (c.text.loop) |lp| {
+            if (i >= lp.core_start and i < lp.core_end) try controllers(l, ck, &c.text, i, lp.gate_rank, &layer.controllers);
+        }
     }
     if (ck.records == null and ck.unused() != 0) return error.UnusedCheckpointTensor;
 }

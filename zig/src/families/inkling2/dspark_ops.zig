@@ -68,8 +68,10 @@ pub const Kernels = struct {
     pick: cuda.Function,
     vocab_rows: cuda.Function,
     pick_rows: cuda.Function,
+    pick_rows_map: cuda.Function,
     many: Many,
     mini_tap: cuda.Function,
+    tap_n: cuda.Function,
     mini_hidden: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
@@ -93,7 +95,9 @@ pub const Kernels = struct {
             .pick = try mod.function("tf_ink2_dsp_pick_merge"),
             .vocab_rows = try mod.function("tf_ink2_dsp_vocab_rows"),
             .pick_rows = try mod.function("tf_ink2_dsp_pick_rows"),
+            .pick_rows_map = try mod.function("tf_ink2_dsp_pick_rows_map"),
             .mini_tap = try mod.function("tf_ink2_mini_tap"),
+            .tap_n = try mod.function("tf_ink2_tap_n"),
             .mini_hidden = try mod.function("tf_ink2_mini_hidden"),
             .many = .{
                 .qk = try mod.function("tf_ink2_dsp_qk_many"),
@@ -101,7 +105,11 @@ pub const Kernels = struct {
                 .merge = try mod.function("tf_ink2_dsp_merge_many"),
                 .ctx = try mod.function("tf_ink2_dsp_ctx_many"),
                 .rnn = try mod.function("tf_ink2_dsp_rnn_many"),
+                .rnn_gemv = try mod.function("tf_ink2_dsp_rnn_gemv_many"),
+                .rnn_act = try mod.function("tf_ink2_dsp_rnn_act_many"),
                 .pick = try mod.function("tf_ink2_dsp_pick_many"),
+                .pick_bf16_part = try mod.function("tf_ink2_dsp_pick_bf16_part"),
+                .pick_part_merge = try mod.function("tf_ink2_dsp_pick_part_merge"),
             },
         };
     }
@@ -263,6 +271,16 @@ pub fn pickRows(k: *const Kernels, s: cuda.Stream, picks: u64, world: usize, row
     try go(k.pick_rows, s, .{ .x = @intCast(rows) }, 32, &a);
 }
 
+pub fn pickRowsMap(k: *const Kernels, s: cuda.Stream, picks: u64, world: usize, rows: usize, walk: u64, t: usize, j: usize, hot_vocab: u64) !void {
+    var a: cuda.Args = .{};
+    a.add(picks);
+    for ([_]usize{ world, rows }) |v| a.add(int(v));
+    a.add(walk);
+    for ([_]usize{ t, j }) |v| a.add(int(v));
+    a.add(hot_vocab);
+    try go(k.pick_rows_map, s, .{ .x = @intCast(rows) }, 32, &a);
+}
+
 /// The batched pass's kernels (dspark_many.cuh): every stream of a pass in one launch.
 pub const Many = struct {
     qk: cuda.Function,
@@ -270,7 +288,11 @@ pub const Many = struct {
     merge: cuda.Function,
     ctx: cuda.Function,
     rnn: cuda.Function,
+    rnn_gemv: cuda.Function,
+    rnn_act: cuda.Function,
     pick: cuda.Function,
+    pick_bf16_part: cuda.Function,
+    pick_part_merge: cuda.Function,
 };
 
 /// dspark_many.cuh's DspStream, field for field: a stream's caches by layer, f_rnn, anchor, keys, race.
@@ -336,7 +358,7 @@ pub fn attendMany(k: *const Kernels, s: cuda.Stream, at: AttnArgs, tab: Table, l
     a.add(tab.dev);
     a.add(int(layer));
     a.add(int(maxc));
-    try go(k.many.attn, s, .{ .x = @intCast(maxc), .y = @intCast(at.hk), .z = @intCast(n) }, 256, &a);
+    try go(k.many.attn, s, .{ .x = @intCast(maxc), .y = @intCast(at.hk * at.T), .z = @intCast(n) }, 128, &a);
     var m: cuda.Args = .{};
     for ([_]u64{ at.po, at.pml, tab.dev }) |v| m.add(v);
     for ([_]i32{ int(layer), at.T, int(maxc), at.T * at.hq }) |v| m.add(v);
@@ -380,7 +402,50 @@ pub fn pickMany(k: *const Kernels, s: cuda.Stream, scores: u64, nv: usize, valid
     try go(k.many.pick, s, .{ .x = @intCast(n) }, 1024, &a);
 }
 
+pub fn rnnManyFast(k: *const Kernels, s: cuda.Stream, cx: u64, cstride: usize, w: u64, w1: u64, walk: u64, t: usize, j: usize, state: u64, raw: u64, latent: u64, n: usize, r: usize, c: usize) !void {
+    if (r != rank) return error.Inkling2DraftShape;
+    var a: cuda.Args = .{};
+    a.add(cx);
+    a.add(@as(i64, @intCast(cstride)));
+    for ([_]u64{ w, w1, walk }) |v| a.add(v);
+    for ([_]usize{ t, j }) |v| a.add(int(v));
+    a.add(state);
+    a.add(raw);
+    for ([_]usize{ r, c }) |v| a.add(int(v));
+    try go(k.many.rnn_gemv, s, .{ .x = @intCast((3 * r + 31) / 32), .y = @intCast(n) }, 256, &a);
+    var b: cuda.Args = .{};
+    for ([_]u64{ raw, state, latent }) |v| b.add(v);
+    b.add(int(r));
+    try go(k.many.rnn_act, s, .{ .x = @intCast(n) }, @intCast(r), &b);
+}
+
+pub fn pickManyBf16(k: *const Kernels, s: cuda.Stream, scores_bf16: u64, ld: usize, nv: usize, valid: usize, base: usize, st: u64, step: usize, part: u64, picks: u64, n: usize) !void {
+    const nchunks: u32 = 32;
+    var a: cuda.Args = .{};
+    a.add(scores_bf16);
+    for ([_]usize{ ld, nv, valid, base }) |v| a.add(int(v));
+    a.add(st);
+    a.add(int(step));
+    a.add(part);
+    try go(k.many.pick_bf16_part, s, .{ .x = nchunks, .y = @intCast(n) }, 256, &a);
+    var b: cuda.Args = .{};
+    b.add(part);
+    b.add(int(nchunks));
+    b.add(int(base));
+    b.add(picks);
+    try go(k.many.pick_part_merge, s, .{ .x = @intCast(n) }, 32, &b);
+}
+
 /// Mini's four visit taps, row-interleaved, including the final post-norm row.
+/// Copy a target visit row into its interleaved `taps_n`-tap block.
+pub fn tapN(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usize, channel: usize, taps_n: usize, width: usize) !void {
+    if (taps_n == 4) return miniTap(k, s, src, dst, rows, channel, width);
+    var a: cuda.Args = .{};
+    for ([_]u64{ src, dst }) |v| a.add(v);
+    for ([_]i32{ int(rows), int(channel), int(taps_n), int(width) }) |v| a.add(v);
+    try go(k.tap_n, s, .{ .x = @intCast((width + 255) / 256), .y = @intCast(rows) }, 256, &a);
+}
+
 pub fn miniTap(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usize, channel: usize, width: usize) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ src, dst }) |v| a.add(v);
@@ -395,7 +460,7 @@ pub fn miniHidden(k: *const Kernels, s: cuda.Stream, y: u64, stride: usize, late
     a.add(@as(i64, @intCast(stride)));
     for ([_]u64{ latent, w, bias, out }) |v| a.add(v);
     for ([_]i32{ int(width), int(r) }) |v| a.add(v);
-    try go(k.mini_hidden, s, .{ .x = @intCast((width + 255) / 256), .y = @intCast(n) }, 256, &a);
+    try go(k.mini_hidden, s, .{ .x = @intCast((width + 7) / 8), .y = @intCast(n) }, 256, &a);
 }
 
 test "dspark ops: argument structs keep dspark.cu's layouts; chunks by absolute position" {

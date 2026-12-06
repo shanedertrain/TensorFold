@@ -308,4 +308,41 @@ FQ_DEV void gdec_body(const Segs& segs, int nseg, int rows, const VT& vt = VT{})
     }
 }
 
+// One segment's 16-row slice: rebased activation/output/scratch pointers; rows outside the slice are untouched.
+FQ_DEV Seg slice_seg(const Seg& s, int r0) {
+    Seg sr = s;
+    if (r0 != 0) {
+        if (s.out != nullptr) sr.out = s.out + size_t(r0) * s.ldo;
+        if (s.acc != nullptr) sr.acc = s.acc + size_t(r0) * s.n128;
+        if (s.tok_in != nullptr) sr.tok_in = s.tok_in + r0;
+        else {
+            sr.xq = s.xq + size_t(r0) * s.ldx;
+            sr.xamax = s.xamax + r0;
+            sr.xsum = s.xsum + r0;
+        }
+    }
+    return sr;
+}
+
+// 16-row slices x WPC warps per unit (17..64 rows via 16-row CTA slices).
+template <class Dec, int VAR, int WPC>
+FQ_DEV void gdec_q16_body(const SegTab& segs, int nseg, int rows) {
+    extern __shared__ int4 dec_sm[];
+    int* red = reinterpret_cast<int*>(dec_sm);
+    unsigned* flag = reinterpret_cast<unsigned*>(red + WPC * 8 * 2 * RSTR);
+    if (nseg <= 0) return;
+    const int parts = rows > 0 ? (rows + 15) / 16 : 4;
+    const int total = parts * (segs[nseg - 1].unit0 + segs[nseg - 1].units);
+    int si = 0;
+    for (int u = blockIdx.x; u < total; u += gridDim.x) {
+        const int uu = u / parts;
+        const int part = u - uu * parts;
+        while (uu >= segs[si].unit0 + segs[si].units) ++si;
+        const int nt = (rows > 0 ? rows : segs[si].ntok) - 16 * part;
+        if (nt <= 0) continue;
+        Seg sr = slice_seg(segs[si], 16 * part);
+        dec_cta<Dec, VAR, 2, WPC, CtaScope, false, NoVs>(sr, min(16, nt), uu - segs[si].unit0, red, flag, 0, NoVs{}, 0);
+    }
+}
+
 }  // namespace tf_fitq

@@ -422,7 +422,7 @@ pub fn kvInt8Refusal(backend: []const u8, model_type: []const u8, kv_cache: ?[]c
     if (!std.mem.eql(u8, fmt, "int8")) return null;
     if (!std.mem.eql(u8, backend, "cuda"))
         return "--kv-cache int8 keeps int8 caches on CUDA; this backend keeps bf16: serve without it";
-    if (!std.mem.eql(u8, model_type, "inkling2_loop"))
+    if (!std.mem.eql(u8, model_type, "inkling2_loop") and !std.mem.eql(u8, model_type, "inkling2"))
         return "--kv-cache int8: this CUDA family does not support int8 attention caches; serve without it";
     return null;
 }

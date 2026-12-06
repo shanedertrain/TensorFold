@@ -314,7 +314,7 @@ pub const Kernels = struct {
             var sg = &tab.s[i];
             const nb: i32 = @intCast(sg.n128 >> 7);
             var nks: i32 = 1;
-            if (sg.nks > 1 and total_nb > 0 and total_nb * 3 <= r.sms) {
+            if (sg.nks > 1 and total_nb > 0 and total_nb * 2 <= r.sms) {
                 const want: i32 = @intCast(@min(@as(u32, @intCast(@divTrunc(sg.kt, 12))), r.sms / total_nb));
                 nks = @max(1, @min(sg.nks, want));
             }

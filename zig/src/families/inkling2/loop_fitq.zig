@@ -31,6 +31,7 @@ pub const Layer = struct {
     wr: Dense,
     wo: Dense,
     gate: Dense,
+    wr_full: bool = false,
     experts: fq.moe.Owned,
 };
 
@@ -121,6 +122,9 @@ pub const Scratch = struct {
     inv_pos: u64,
     moe_y: u64,
     logits_bf16: u64,
+    rel_full: u64 = 0,
+    wr_full_w: u32 = 0,
+    wr_col0: u32 = 0,
     prompt_rows: u32,
     topk: u32,
 
@@ -139,12 +143,17 @@ pub const Scratch = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, fk: *const fq.Kernels, w: *const Weights, c: *const config.Text, outs: DenseOuts, prompt_rows: u32, window_rows: u32) !Scratch {
+        return initTp(gpa, d, fk, w, c, outs, prompt_rows, window_rows, .{});
+    }
+
+    pub fn initTp(gpa: std.mem.Allocator, d: *const cuda.Driver, fk: *const fq.Kernels, w: *const Weights, c: *const config.Text, outs: DenseOuts, prompt_rows: u32, window_rows: u32, tp: config.Tp) !Scratch {
         const h: u32 = c.hidden;
         const slots: u32 = c.topk + 1;
         const pairs: usize = @as(usize, prompt_rows) * slots;
         const nblk = (pairs + 1023) / 1024;
-        const max_items = cuda.grouped.maxItems(pairs, c.experts + 1, fq.moe.tile);
-        var moe_work = try fq.moe.Work.init(d, prompt_rows, slots, c.experts, c.expert_inter, h);
+        const n_exp: u32 = if (w.layers.len > 0) w.layers[0].experts.layer.experts else c.experts;
+        const max_items = cuda.grouped.maxItems(pairs, n_exp + 1, fq.moe.tile);
+        var moe_work = try fq.moe.Work.init(d, prompt_rows, slots, n_exp, c.expert_inter, h);
         errdefer moe_work.free();
 
         var off: usize = 0;
@@ -159,17 +168,23 @@ pub const Scratch = struct {
         const o_it = take(&off, max_items * 12);
         const o_cnt = take(&off, 16);
         const o_rank = take(&off, pairs * 4);
-        const o_hist = take(&off, (nblk + 1) * (c.experts + 1) * 4);
+        const o_hist = take(&off, (nblk + 1) * (n_exp + 1) * 4);
         const o_pk = take(&off, pairs * 4);
         const o_wt = take(&off, pairs * 4);
         const o_sp = take(&off, max_items * 4);
         const o_ip = take(&off, pairs * 4);
         const o_my = take(&off, pairs * h * 4);
         const o_lb = take(&off, @as(usize, window_rows) * c.vocab * 2);
+        var any_wr_full = false;
+        for (w.layers) |l| if (l.wr_full) { any_wr_full = true; break; };
+        const wr_full_w: u32 = @max(c.local.q, c.global.q) * tp.world * c.d_rel;
+        const wr_col0: u32 = @max(c.local.q, c.global.q) * tp.rank * c.d_rel;
+        const o_rf = if (any_wr_full) take(&off, @as(usize, prompt_rows) * wr_full_w * 2) else 0;
         var plan_buf = try cuda.DeviceBuffer.alloc(d, @max(off, 256));
         errdefer plan_buf.free();
         const base = plan_buf.ptr;
         const logits_bf16 = base + o_lb;
+        const rel_full: u64 = if (any_wr_full) base + o_rf else 0;
 
         const layer_tables = try gpa.alloc(LayerTables, w.layers.len);
         errdefer gpa.free(layer_tables);
@@ -179,18 +194,19 @@ pub const Scratch = struct {
             const hd = c.heads(@intCast(li));
             const q_w: u32 = hd.q * hd.dim;
             const kv_w: u32 = hd.kv * hd.dim;
-            const rel_w: u32 = hd.q * c.d_rel;
+            const rel_w: u32 = if (l.wr_full) hd.q * tp.world * c.d_rel else hd.q * c.d_rel;
+            const rel_out: u64 = if (l.wr_full) rel_full else outs.rel_raw;
             // Order [wq, wk, wv, gate, wr] so 5-way same-sign groups pack 64 blocks in span 0 + narrow wr(3) in span 1.
             var same: fd.Call = .{};
             try addCoded(&same, l.wq, outs.q_raw, q_w);
             try addCoded(&same, l.wk, outs.k_raw, kv_w);
             try addCoded(&same, l.wv, outs.v_raw, kv_w);
             try addCoded(&same, l.gate, outs.gate, q_w);
-            try addCoded(&same, l.wr, outs.rel_raw, rel_w);
+            try addCoded(&same, l.wr, rel_out, rel_w);
             var qrg: fd.Call = .{};
             try addCoded(&qrg, l.wq, outs.q_raw, q_w);
             try addCoded(&qrg, l.gate, outs.gate, q_w);
-            try addCoded(&qrg, l.wr, outs.rel_raw, rel_w);
+            try addCoded(&qrg, l.wr, rel_out, rel_w);
             var ck: fd.Call = .{};
             try addCoded(&ck, l.wk, outs.k_raw, kv_w);
             var cv: fd.Call = .{};
@@ -226,7 +242,7 @@ pub const Scratch = struct {
                 n_multi += 1;
                 const qw: u32 = hd.q * hd.dim;
                 const kvw: u32 = hd.kv * hd.dim;
-                const rw: u32 = hd.q * c.d_rel;
+                const rw: u32 = if (l.wr_full) hd.q * tp.world * c.d_rel else hd.q * c.d_rel;
                 m_acc = @max(m_acc, fd.aligned(fq.accBytes(qw)) * 2 + fd.aligned(fq.accBytes(rw)) + fd.aligned(fq.accBytes(kvw)) * 2);
                 m_cnt = @max(m_cnt, fd.aligned(fq.countBytes(qw)) * 2 + fd.aligned(fq.countBytes(rw)) + fd.aligned(fq.countBytes(kvw)) * 2);
             }
@@ -238,19 +254,20 @@ pub const Scratch = struct {
             const hd = c.heads(@intCast(li));
             const qw: u32 = hd.q * hd.dim;
             const kvw: u32 = hd.kv * hd.dim;
-            const rw: u32 = hd.q * c.d_rel;
+            const rw: u32 = if (l.wr_full) hd.q * tp.world * c.d_rel else hd.q * c.d_rel;
+            const rel_out: u64 = if (l.wr_full) rel_full else outs.rel_raw;
             layer_tables[li].attn_multi = try multi.planInkCore(
                 fk,
                 .{ l.wq.coded.isign, l.gate.coded.isign, l.wk.coded.isign, l.wv.coded.isign },
                 .{ l.wq.coded.m, l.gate.coded.m, l.wr.coded.m },
-                .{ outs.q_raw, outs.gate, outs.rel_raw },
+                .{ outs.q_raw, outs.gate, rel_out },
                 .{ qw, qw, rw },
                 .{ l.wk.coded.m, l.wv.coded.m },
                 .{ outs.k_raw, outs.v_raw },
                 .{ kvw, kvw },
             );
         }
-        return .{ .gpa = gpa, .dense = dense, .multi = multi, .layer_tables = layer_tables, .unembed_tbl = unembed_tbl, .moe_work = moe_work, .plan_buf = plan_buf, .plan = .{ .members = base + o_mem, .items = base + o_it, .counts = base + o_cnt, .rank = base + o_rank, .hist = base + o_hist }, .picks_pad = base + o_pk, .wts_pad = base + o_wt, .seg_prefix = base + o_sp, .inv_pos = base + o_ip, .moe_y = base + o_my, .logits_bf16 = logits_bf16, .prompt_rows = prompt_rows, .topk = c.topk };
+        return .{ .gpa = gpa, .dense = dense, .multi = multi, .layer_tables = layer_tables, .unembed_tbl = unembed_tbl, .moe_work = moe_work, .plan_buf = plan_buf, .plan = .{ .members = base + o_mem, .items = base + o_it, .counts = base + o_cnt, .rank = base + o_rank, .hist = base + o_hist }, .picks_pad = base + o_pk, .wts_pad = base + o_wt, .seg_prefix = base + o_sp, .inv_pos = base + o_ip, .moe_y = base + o_my, .logits_bf16 = logits_bf16, .rel_full = rel_full, .wr_full_w = wr_full_w, .wr_col0 = wr_col0, .prompt_rows = prompt_rows, .topk = c.topk };
     }
 
     fn multiEligible(l: Layer, h: u32) bool {
@@ -346,6 +363,7 @@ pub fn admit(index: core.fitq.Index, c: *const config.Config) !void {
 /// Upload and repack all FITQ 1.0 coded projections, embedding, unembed, and routed experts into one GPU arena.
 pub const load = @import("loop_fitq_load.zig").load;
 pub const loadWithHeadroom = @import("loop_fitq_load.zig").loadWithHeadroom;
+pub const loadWithHeadroomTp = @import("loop_fitq_load.zig").loadWithHeadroomTp;
 
 fn runExact(glue: *const ops.Kernels, s: cuda.Stream, w: Dense, x: u64, out: u64, rows: usize, n: usize, k: usize) !void {
     switch (w) {
@@ -393,8 +411,9 @@ pub fn runExperts(fk: *const Kernels, mk: *const modelopt.Kernels, s: cuda.Strea
     const fuse = @import("loop_fitq_fuse.zig");
     const p5_opt = p4_opt and @import("loop_engine.zig").p5OptOn();
     const act_ctx: ActCtx = .{ .mk = mk, .caps = caps, .fast = opt };
-    const ar_ctx: fuse.ActRotCtx = .{ .fk = &mk.fitq_fuse, .gc = caps.gate, .uc = caps.up, .p5_opt = p5_opt };
-    const act_rot: ?fq.moe.ActRot = if (p4_opt and opt and layer.dn.rot_in == 128 and layer.width == 1152) .{ .ctx = &ar_ctx, .f = fuse.actRotCb } else null;
+    const ar_ctx: fuse.ActRotCtx = .{ .fk = &mk.fitq_fuse, .gc = caps.gate, .uc = caps.up, .p5_opt = p5_opt, .rot_in = layer.dn.rot_in };
+    const act_rot_ok = p4_opt and opt and ((layer.dn.rot_in == 128 and layer.width == 1152) or ((layer.dn.rot_in == 64 or layer.dn.rot_in == 128 or layer.dn.rot_in == 256) and layer.width == 2304));
+    const act_rot: ?fq.moe.ActRot = if (act_rot_ok) .{ .ctx = &ar_ctx, .f = fuse.actRotCb } else null;
     if (prefill_u8) |pf| if (p5_opt and mk.fitq_fuse.pre8_u8_ok and pf.dims % 64 == 0 and pf.width % 64 == 0) {
         const t = fq.moe.prompt_tile;
         const nseg: u32 = @intCast(cuda.grouped.maxItems(rows * slots, pf.experts + 1, t));
@@ -444,7 +463,7 @@ pub fn forwardEmbed(fk: *const fq.Kernels, glue: *const ops.Kernels, s: cuda.Str
 }
 
 /// Project Q, K, V, rel, gate for one FITQ layer via pre-planned fitq_dense tables (sink stays exact BF16).
-pub fn forwardAttnIn(fk: *const fq.Kernels, glue: *const ops.Kernels, s: cuda.Stream, sc: *const Scratch, layer_idx: usize, l: *const Layer, u_q: u64, u_k: u64, u_v: u64, q_raw: u64, k_raw: u64, v_raw: u64, rel_raw: u64, gate_out: u64, rows: usize, h: usize, q_w: usize, kv_w: usize, rel_w: usize, p3_opt: bool, p4_opt: bool, fed: AttnFed) !void {
+pub fn forwardAttnIn(fk: *const fq.Kernels, glue: *const ops.Kernels, s: cuda.Stream, sc: *const Scratch, layer_idx: usize, l: *const Layer, u_q: u64, u_k: u64, u_v: u64, q_raw: u64, k_raw: u64, v_raw: u64, rel_raw: u64, gate_out: u64, rows: usize, h: usize, q_w: usize, kv_w: usize, rel_w: usize, p3_opt: bool, p4_opt: bool, fed: AttnFed, sink_w: u64, sink_out: u64, sink_j: usize) !bool {
     const lt = sc.layer_tables[layer_idx];
     const r: u32 = @intCast(rows);
     const fuse = @import("loop_fitq_fuse.zig");
@@ -464,10 +483,28 @@ pub fn forwardAttnIn(fk: *const fq.Kernels, glue: *const ops.Kernels, s: cuda.St
         if (lt.attn_v) |idx| try sc.dense.run(s, fk, sc.dense.at(idx), u_v, r);
     }
     try runExact(glue, s, l.wq, u_q, q_raw, rows, q_w, h);
-    try runExact(glue, s, l.wk, u_k, k_raw, rows, kv_w, h);
-    try runExact(glue, s, l.wv, u_v, v_raw, rows, kv_w, h);
-    try runExact(glue, s, l.wr, u_q, rel_raw, rows, rel_w, h);
+    var sink_done = false;
+    if (p4_opt and rows <= 16 and h == 4608 and !l.wr_full and sink_w != 0 and sink_j > 0 and l.wk == .exact and l.wv == .exact and l.wr == .exact) {
+        const wk = l.wk.exact;
+        const wv = l.wv.exact;
+        const wr = l.wr.exact;
+        if ((u_q | u_k | u_v | wk | wv | wr | sink_w) % 16 == 0) {
+            try ops.rowdotQuadV576(glue, s, u_k, wk, k_raw, kv_w, u_v, wv, v_raw, kv_w, u_q, wr, rel_raw, rel_w, u_q, sink_w, sink_out, sink_j, rows, h);
+            sink_done = true;
+        }
+    }
+    if (!sink_done) {
+        try runExact(glue, s, l.wk, u_k, k_raw, rows, kv_w, h);
+        try runExact(glue, s, l.wv, u_v, v_raw, rows, kv_w, h);
+        if (l.wr_full) {
+            try runExact(glue, s, l.wr, u_q, sc.rel_full, rows, sc.wr_full_w, h);
+            try ops.sliceColsBf16(glue, s, sc.rel_full, rel_raw, rows, sc.wr_full_w, rel_w, sc.wr_col0);
+        } else {
+            try runExact(glue, s, l.wr, u_q, rel_raw, rows, rel_w, h);
+        }
+    }
     try runExact(glue, s, l.gate, u_q, gate_out, rows, q_w, h);
+    return sink_done;
 }
 
 /// Unembed BF16 `hidden[heads][h]` through FITQ coded or exact head into FP32 `logits[heads][unpadded]` before softcap.

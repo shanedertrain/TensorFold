@@ -96,26 +96,23 @@ pub const Backend = struct {
 
     fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
         const b = self(ptr);
-        if (!std.mem.eql(u32, taps, &dspark.taps)) return error.UnsupportedInkling2Taps;
-        if (b.m.w.c.mtp) |mtp| {
-            if (mtp.taps_n != dspark.taps.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &dspark.taps))
-                return error.UnsupportedInkling2Taps;
-        }
+        if (!std.mem.eql(u32, taps, b.m.tapSlice())) return error.UnsupportedInkling2Taps;
         if (!b.k.hasDraftKernels()) return error.DSparkKernelsMissing;
         try b.m.prepareTaps();
     }
 
     fn features(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
         const b = self(ptr);
-        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
+        const want = b.m.tapSlice();
+        if (!std.mem.eql(u32, taps, want) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
         const l = try b.laneOf(s);
         if (start < l.base or count == 0 or start + count > l.base + l.tap_rows) return error.Inkling2TapsNotHeld;
-        const row_bytes = dspark.taps.len * dspark.hidden * 2;
+        const row_bytes = want.len * b.m.w.c.text.hidden * 2;
         return .{
             .buffer = b.m.s.taps,
             .offset = (l.tap_row0 + start - l.base) * row_bytes,
             .rows = count,
-            .row_bytes = row_bytes,
+            .row_bytes = @intCast(row_bytes),
             .space = .device,
             .dtype = .bf16,
         };
@@ -123,7 +120,7 @@ pub const Backend = struct {
 
     fn prefillFeatures(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
         const b = self(ptr);
-        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
+        if (!std.mem.eql(u32, taps, b.m.tapSlice()) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
         const l = try b.opening(s);
         errdefer release(ptr, s);
         while (true) {

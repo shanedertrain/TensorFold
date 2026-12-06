@@ -116,6 +116,7 @@ pub const Drafted = struct {
         m.fixed_draft_block = d.fixed_block;
         m.draft_prior = d.prior;
         m.plain_guard = d.plain_guard;
+        if (d.plain_streams > 0) m.plain_streams = d.plain_streams;
         m.draft_streams = d.batched;
         m.draft_probabilities = false;
         m.head_trees = d.trees;

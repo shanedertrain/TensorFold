@@ -86,6 +86,9 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const verbs = @import("tp.zig").verbsModule(b, target, optimize);
     const glm = glmCudaShared(b, target, optimize, cuda, core, lanes, heat, api, canon, verbs);
     const dense = @import("cuda_dense.zig").module(b, target, optimize, cuda, core, lanes);
+    const flashnext = flashnextModuleShared(b, target, optimize, cuda, core, lanes, qwen_vision, api, verbs);
+    const shared_tp = flashnext.import_table.get("tp").?;
+    const shared_tp_kernel = flashnext.import_table.get("tp_kernel").?;
     const mod = b.createModule(.{
         .root_source_file = b.path("zig/src/native/cuda.zig"),
         .target = target,
@@ -101,7 +104,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "lfm2", .module = lfm2Module(b, target, optimize, cuda, core) },
             .{ .name = "core", .module = core },
             .{ .name = "tensorfold", .module = core },
-            .{ .name = "flashnext", .module = flashnextModuleShared(b, target, optimize, cuda, core, lanes, qwen_vision, api, verbs) },
+            .{ .name = "flashnext", .module = flashnext },
             .{ .name = "glm_cuda", .module = glm },
             .{ .name = "mesh", .module = glm.import_table.get("mesh").? }, // the launch resolver's, GLM's one instance
             .{ .name = "qwen3_cuda", .module = qwen3Module(b, target, optimize, cuda, core, lanes, api) },
@@ -111,12 +114,12 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "gemma4_cuda", .module = @import("gemma4_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "spark25", .module = @import("spark25.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "lfm2_moe_cuda", .module = @import("lfm2_moe_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
-            .{ .name = "inkling2", .module = @import("inkling2.zig").module(b, target, optimize, cuda, core, lanes) },
+            .{ .name = "inkling2", .module = @import("inkling2.zig").moduleOver(b, target, optimize, cuda, core, lanes, shared_tp, shared_tp_kernel) },
             .{ .name = "lfm3_cuda", .module = @import("lfm3_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "dory", .module = @import("dory.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "dots_mocr_cuda", .module = @import("dots_mocr_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
             .{ .name = "llama_cuda", .module = @import("llama_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
-            .{ .name = "muse_spark", .module = @import("muse.zig").moduleOver(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
+            .{ .name = "muse_spark", .module = @import("muse.zig").moduleOver(b, target, optimize, cuda, core, lanes, shared_tp) },
             .{ .name = "ricursive_cuda", .module = @import("ricursive_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
         },
     });

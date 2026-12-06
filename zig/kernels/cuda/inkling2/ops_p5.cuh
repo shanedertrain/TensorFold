@@ -235,10 +235,11 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_rowdot_tc_mid(
 // 288t uint4/float4 vectorized static causal conv for C=2304 (attn_conv mode=1, mlp_conv mode=2; bit-exact).
 extern "C" __global__ void __launch_bounds__(288) tf_ink2_conv_static_p5(const ink2f::ConvArgs a, int chunk) {
     using namespace ink2p5;
-    const int base = static_cast<int>(threadIdx.x) * 8, C = a.C;
+    // hill-climb E02: blockIdx.z splits the 2304 channels over gridDim.z blocks (each channel is independent: same bits).
+    const int base = static_cast<int>(blockIdx.z * blockDim.x + threadIdx.x) * 8, C = a.C;
     const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
     const int r0 = static_cast<int>(blockIdx.x) * chunk;
-    if (r0 >= sg.y) return;
+    if (r0 >= sg.y || base >= C) return;
     float* state = a.state + sg.z * a.state_stride;
     const uint16_t* x16 = static_cast<const uint16_t*>(a.x);
     float w0[8], w1[8], w2[8], w3[8];

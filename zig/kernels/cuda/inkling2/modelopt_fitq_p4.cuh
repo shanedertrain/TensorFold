@@ -342,3 +342,99 @@ extern "C" __global__ void __launch_bounds__(160) tf_ink2moe_act_rot128_8(
     xsum[row] = tot;
   }
 }
+
+template <int ROT>
+__device__ __forceinline__ void actRot288Body(
+    const __nv_bfloat16* __restrict__ gu, int D, float gc, float uc, const uint32_t* __restrict__ isign,
+    const int* __restrict__ sidx, int sstride, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+  __shared__ float r_mx[9];
+  __shared__ int r_sum[9];
+  const size_t row = blockIdx.x;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5, base = tid * 8;
+  float x[8] = {};
+  if (base < D) {
+    const __nv_bfloat16* gr = gu + row * 2 * D + base;
+    const __nv_bfloat16* ur = gr + D;
+    const uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gr));
+    const uint4 u8 = __ldg(reinterpret_cast<const uint4*>(ur));
+    const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&g8);
+    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&u8);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (base + j < D) {
+        const __nv_bfloat16 v = actEval(gp[j], up[j], gc, uc);
+        x[j] = tf_fitq::bf2f_bits(__bfloat16_as_ushort(v));
+      }
+    }
+    if (isign) {
+      const uint32_t* sg = isign + (sidx ? static_cast<size_t>(sidx[row]) * sstride : 0);
+      const uint32_t word = __ldg(sg + (base >> 5));
+      const int shft = base & 31;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) if (base + j < D) x[j] = tf_fitq::fneg_if(x[j], (word >> (shft + j)) & 1u);
+    }
+  }
+  tf_fitq::fwht_cta<8, ROT>(x, tid, 288, lane, nullptr);
+  float m = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float a = fabsf(x[j]);
+    m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+  }
+  m = tf_fitq::warp_max(m);
+  if (lane == 0) r_mx[w] = m;
+  __syncthreads();
+  float amax = r_mx[0];
+#pragma unroll
+  for (int i = 1; i < 9; ++i) amax = fmaxf(amax, r_mx[i]);
+  const bool bad = amax == __int_as_float(0x7F800000);
+  if (bad) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = 0.f;
+  }
+  const float s = amax > 0.f && !bad ? tf_fitq::fdiv(127.f, amax) : 0.f;
+  int sum = 0;
+  uint32_t* dst = reinterpret_cast<uint32_t*>(xq + row * ldq + base);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    uint32_t q[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      q[i] = tf_fitq::f2u(tf_fitq::fadd(tf_fitq::fmul(x[4 * k + i], s), 12582912.f));
+      sum += int(int8_t(q[i] & 255u));
+    }
+    if (base + 4 * k < ldq) dst[k] = __byte_perm(__byte_perm(q[0], q[1], 0x0040), __byte_perm(q[2], q[3], 0x0040), 0x5410);
+  }
+  sum = tf_fitq::warp_isum(sum);
+  if (lane == 0) r_sum[w] = sum;
+  __syncthreads();
+  if (tid == 0) {
+    int tot = 0;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) tot += r_sum[i];
+    xamax[row] = bad ? __int_as_float(0x7FFFFFFF) : amax;
+    xsum[row] = tot;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(288) tf_ink2moe_act_rot64_8_288(
+    const __nv_bfloat16* __restrict__ gu, int D, float gc, float uc, const uint32_t* __restrict__ isign,
+    const int* __restrict__ sidx, int sstride, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+  actRot288Body<64>(gu, D, gc, uc, isign, sidx, sstride, xq, ldq, xamax, xsum);
+}
+
+extern "C" __global__ void __launch_bounds__(288) tf_ink2moe_act_rot128_8_288(
+    const __nv_bfloat16* __restrict__ gu, int D, float gc, float uc, const uint32_t* __restrict__ isign,
+    const int* __restrict__ sidx, int sstride, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+  actRot288Body<128>(gu, D, gc, uc, isign, sidx, sstride, xq, ldq, xamax, xsum);
+}
+
+extern "C" __global__ void __launch_bounds__(288) tf_ink2moe_act_rot256_8_288(
+    const __nv_bfloat16* __restrict__ gu, int D, float gc, float uc, const uint32_t* __restrict__ isign,
+    const int* __restrict__ sidx, int sstride, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+  actRot288Body<256>(gu, D, gc, uc, isign, sidx, sstride, xq, ldq, xamax, xsum);
+}

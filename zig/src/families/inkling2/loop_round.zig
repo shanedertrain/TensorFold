@@ -38,6 +38,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
     const h: usize = c.hidden;
     if (chains.len == 0 or chains.len > max_slots) return error.BadLoopRows;
     for (chains) |ch| for (ch.tokens) |token| if (token >= c.vocab) return error.InvalidToken; // every stream, before any launch
+    if (m.tp_leader) if (m.tp_sync) |sy| try sy.sendForwardRound(s, chains, head0, heads, record);
     var parts: [max_slots]Part = undefined;
     var ids: [prompt_rows]i32 = undefined;
     var pos: [prompt_rows]i32 = undefined;
@@ -110,8 +111,8 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
     var partial = m.s.partial_a;
     var next = m.s.partial_b;
     var n_blocks: usize = 0;
-    const lp = c.loop.?;
-    const core_layers: usize = lp.core_end - lp.core_start;
+    const lp_opt = c.loop;
+    const core_layers: usize = if (lp_opt) |lp| lp.core_end - lp.core_start else 0;
     const loop_opt = engine.loopOptOn();
     const p3_opt = loop_opt and engine.p3OptOn();
     const p4_opt = p3_opt and engine.p4OptOn();
@@ -122,24 +123,27 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
 
     for (m.w.p.visits[0..m.w.p.n_visits], 0..) |visit, vi| {
         if (m.s.taps != 0) {
-            for (dspark.taps[0 .. dspark.taps.len - 1], 0..) |tap, channel| {
-                if (vi == tap) try k.captureTap(s, partial, m.s.taps, rows, channel, h);
+            const ts = m.tapSlice();
+            for (ts[0 .. ts.len - 1], 0..) |tap, channel| {
+                if (vi == tap) try k.captureTap(s, partial, m.s.taps, rows, channel, ts.len, h);
             }
         }
         const layer = m.w.p.at(visit.layer);
         const lw = &m.w.layers[visit.layer];
-        if (visit.pass >= 2 and visit.layer == lp.core_start) {
-            try m.copy(s, partial, m.s.prelude, rows * h * 2);
-            n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
-            if (batch_msgs) {
-                if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps)
-                else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
+        if (lp_opt) |lp| {
+            if (visit.pass >= 2 and visit.layer == lp.core_start) {
+                try m.copy(s, partial, m.s.prelude, rows * h * 2);
+                n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
+                if (batch_msgs) {
+                    if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps)
+                    else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm, m.w.cross_kv, m.s.messages, rows, core_layers, h, c.eps, p3_opt);
+                }
             }
         }
         const messages = visit.hasMessages();
         const raw_stride = rows * h * 4;
         const norm_stride = rows * h * 2;
-        const core_j: usize = if (messages) visit.layer - lp.core_start else 0;
+        const core_j: usize = if (messages) visit.layer - lp_opt.?.core_start else 0;
         if (messages and !batch_msgs) {
             if (p5_opt and h == 2304) try loop_math.messagesP5(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps)
             else try loop_math.messagesOpt(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps, p3_opt);
@@ -205,21 +209,24 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
         const rel_width: usize = @as(usize, layer.heads.q) * c.d_rel;
         const taps: usize = @as(usize, layer.heads.kv) * config.conv_taps;
+        var sink_done = false;
         if (m.w.fitq) |*fw| {
-            try loop_fitq.forwardAttnIn(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, &fw.layers[visit.layer], u_q, u_k, u_v, m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.rel_raw, m.s.gate, rows, h, q_width, kv_width, rel_width, p3_opt, p4_opt, attn_fed);
+            sink_done = try loop_fitq.forwardAttnIn(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, &fw.layers[visit.layer], u_q, u_k, u_v, m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.rel_raw, m.s.gate, rows, h, q_width, kv_width, rel_width, p3_opt, p4_opt, attn_fed, lw.attn.sink, m.s.sink, layer.heads.q);
         } else {
             try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, rel_width, h, true, false);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
         }
-        if (p4_opt and rows <= window_rows) try ops.rowdotP4(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
-        else if (p3_opt and rows <= window_rows) try ops.rowdotP3(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
-        else try ops.rowdotOpt(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false, loop_opt);
+        if (!sink_done) {
+            if (p4_opt and rows <= window_rows) try ops.rowdotP4(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
+            else if (p3_opt and rows <= window_rows) try ops.rowdotP3(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
+            else try ops.rowdotOpt(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false, loop_opt);
+        }
 
         const geometry = m.layerGeometry(visit.layer);
         const dynamic = layer.kind == .global;
         if (dynamic) {
-            if (p4_opt and rows <= window_rows and h == 2304) {
+            if (p4_opt and rows <= window_rows and (h == 2304 or h == 4608)) {
                 try ops.rowdotPairP4(&k.glue, s, u_k, lw.attn.k_dynamic, m.s.k_dynamic, u_v, lw.attn.v_dynamic, m.s.v_dynamic, rows, taps, h, false, 2);
             } else if (p3_opt and rows <= window_rows and h % 256 == 0) {
                 try ops.rowdotPair(&k.glue, s, u_k, lw.attn.k_dynamic, m.s.k_dynamic, u_v, lw.attn.v_dynamic, m.s.v_dynamic, rows, taps, h, false, 2);
@@ -270,7 +277,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, max_pos + 1) else base_stride;
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
             const decode_global_ok = if (longctx_opt) max_pos < attention.global_sub else stride == 1;
-            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 8 and (layer.kind != .global or decode_global_ok)) {
                 try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
             } else {
                 if (loop_opt) {
@@ -299,7 +306,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, p.p0 + p.n) else base_stride;
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + r0 * q_width * 2, m.s.k_conv + r0 * kv_width * 2, m.s.v_conv + r0 * kv_width * 2, m.s.rel_raw + r0 * rel_width * 2 }, .{ lw.attn.q_scale, lw.attn.rel_scale }, q_prepared, rel_prepared, cache);
             const decode_global_ok = if (longctx_opt) (p.p0 + p.n - 1) < attention.global_sub else stride == 1;
-            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 8 and (layer.kind != .global or decode_global_ok)) {
                 try attention.attendDecodeP5(&k.attn, s, r, geometry, q_prepared, cache, rel_prepared, lw.attn.rel_proj, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
             } else {
                 if (loop_opt) {
@@ -311,6 +318,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         if (m.w.fitq) |*fw| {
             try loop_fitq.forwardWo(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, fw.layers[visit.layer].wo, m.s.attn_heads, m.s.attn_out, rows, h, q_width, p4_opt);
         } else try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
+        if (m.tp) |g| try g.allReduceBf16Sum(s, m.s.attn_out, rows * h);
 
         if (layer.boundary) {
             try m.copy(s, m.s.blocks[n_blocks], partial, rows * h * 2);
@@ -392,8 +400,23 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         } else {
             try ops.mixOpt(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows), loop_opt);
         }
-        const fitq_pad = p3_opt and m.fitq != null and c.experts <= 256;
-        if (p4_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
+        const fitq_pad = p3_opt and m.fitq != null and c.experts <= 512;
+        var ep_remapped = false;
+        if (p5_opt and rows <= 32 and c.experts == 384 and c.topk == 8 and h == 4608) {
+            const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+            const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+            const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
+            const has_ep = m.tp != null and m.w.tp.world > 1;
+            const ep_loc: i32 = if (has_ep) @intCast(m.w.local_experts) else 0;
+            const ep_e0: i32 = if (has_ep) @intCast(@as(usize, m.w.tp.rank) * m.w.local_experts) else 0;
+            const ep_e1: i32 = ep_e0 + ep_loc;
+            if (rows == 1) {
+                try ops.routerTopkP5Small(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.route_scores, pk, wt, m.s.router_done, h, c.route_scale, sent, ep_e0, ep_e1, ep_loc);
+            } else {
+                try ops.routerTopkP5SmallNr(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.route_scores, pk, wt, m.s.router_done, rows, h, c.route_scale, sent, ep_e0, ep_e1, ep_loc);
+            }
+            ep_remapped = has_ep;
+        } else if (p4_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
             const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
             const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
             const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
@@ -403,12 +426,22 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             else try ops.rowdotOpt(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true, loop_opt);
             if (fitq_pad) {
                 try ops.topkPad(&k.glue, s, m.s.route_scores, lw.router_bias, m.fitq.?.picks_pad, m.fitq.?.wts_pad, rows, c.experts, c.topk, c.route_scale, @intCast(c.experts));
-            } else if (p3_opt and c.experts <= 256) {
+            } else if (p3_opt and c.experts <= 512) {
                 try ops.topkPad(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, -1);
             } else try ops.topkOpt(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, loop_opt);
         }
+        if (!ep_remapped and m.tp != null and m.w.tp.world > 1) {
+            const e_loc: usize = m.w.local_experts;
+            const e0: usize = @as(usize, m.w.tp.rank) * e_loc;
+            const e1: usize = e0 + e_loc;
+            const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+            const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+            const total: usize = rows * (if (fitq_pad) c.topk + 1 else c.topk);
+            try ops.epRemap(&k.glue, s, pk, wt, total, e0, e1, e_loc);
+        }
         if (m.w.fitq) |*fw| {
             try loop_fitq.runExperts(&k.fitq.?, &k.moe, s, &m.fitq.?, fw.layers[visit.layer].experts.layer, fw.prefillLayer(visit.layer, rows, p4_opt and engine.p5OptOn()), .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, fuse_rot, fitq_pad, null, p4_opt);
+            if (m.tp) |g| try g.allReduceBf16Sum(s, m.s.moe_out, rows * h);
         } else if (lw.tfq3_experts) |tl| {
             const tk = if (k.tfq3) |*t| t else return error.Tfq3NotLoaded;
             const b = modelopt.layout(m.s.moe_scratch, rows, c.topk, h, c.expert_inter);
@@ -449,17 +482,21 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         }
         std.mem.swap(u64, &partial, &next);
 
-        if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
-        if (visit.pass > 0 and visit.pass < lp.passes and visit.layer + 1 == lp.core_end) {
-            try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
-            try m.copy(s, m.s.bank1, partial, rows * h * 2);
+        if (lp_opt) |lp| {
+            if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
+            if (visit.pass > 0 and visit.pass < lp.passes and visit.layer + 1 == lp.core_end) {
+                try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
+                try m.copy(s, m.s.bank1, partial, rows * h * 2);
+            }
         }
     }
 
+    if (m.tp != null and m.w.tp.rank != 0) return;
     if (heads == 0 and m.s.taps == 0) return;
     try ops.mixOpt(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, rows), loop_opt);
     if (m.s.taps != 0) {
-        try k.captureTap(s, m.s.hidden, m.s.taps, rows, dspark.taps.len - 1, h);
+        const ts = m.tapSlice();
+        try k.captureTap(s, m.s.hidden, m.s.taps, rows, ts.len - 1, ts.len, h);
     }
     if (heads == 0) return;
     if (m.w.fitq) |*fw| {

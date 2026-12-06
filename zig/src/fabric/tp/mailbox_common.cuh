@@ -381,7 +381,7 @@ __device__ __noinline__ bool wait_flag(const uint32_t *flag, uint32_t seq, const
             *seen = v;
             return true;
         }
-        if ((++polls & 63u) == 0u) {
+        if ((++polls & 4095u) == 0u) {
             const uint64_t now = globaltimer();
             const bool aborted = ld_relaxed_sys(ctrl + kCtrlAbort) != 0u;
             const bool late = now > t0 && now - t0 > timeout_ns;
@@ -412,7 +412,7 @@ __device__ __noinline__ bool wait_flag_shared(const uint32_t *flag, uint32_t seq
             *seen = seq;
             return true;
         }
-        if ((++polls & 63u) == 0u) {
+        if ((++polls & 4095u) == 0u) {
             const uint64_t now = globaltimer();
             const bool aborted = ld_relaxed_sys(ctrl + kCtrlAbort) != 0u;
             const bool late = now > t0 && now - t0 > timeout_ns;

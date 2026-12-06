@@ -27,6 +27,9 @@ pub const Layer = struct {
 pub const Weights = struct {
     gpa: std.mem.Allocator,
     c: config.Config,
+    full_text: config.Text,
+    tp: config.Tp = .{},
+    local_experts: u32 = 0,
     p: plan_.Plan,
     embed: u64 = 0,
     embed_norm: u64 = 0,
@@ -73,6 +76,7 @@ const Loader = struct {
     io: ?std.Io,
     dir: ?[]const u8,
     is_fitq: bool = false,
+    tp: config.Tp = .{},
 
     pub fn experts(l: *Loader, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, i: u32, out: *Layer) !void {
         out.tfq3_experts = null;
@@ -127,11 +131,76 @@ const Loader = struct {
         return p;
     }
 
+    fn f32ToBf16(v: u32) u16 {
+        const lsb = (v >> 16) & 1;
+        return @truncate((v +% 0x7fff +% lsb) >> 16);
+    }
+
+    fn fetchBytes(l: *Loader, ck: *core.Checkpoint, name: []const u8, dtype: core.safetensors.DType, dims: []const usize, owned: *?[]u8) ![]const u8 {
+        owned.* = null;
+        if (ck.expect(name, dtype, dims)) |t| return t.bytes else |err| {
+            if (!l.is_fitq or (dtype != .bf16 and dtype != .f32)) return err;
+            const alt: core.safetensors.DType = if (dtype == .bf16) .f32 else .bf16;
+            const t = try ck.expect(name, alt, dims);
+            const n = if (alt == .f32) t.bytes.len / 4 else t.bytes.len / 2;
+            if (dtype == .bf16) {
+                const out = try l.w.gpa.alloc(u8, n * 2);
+                owned.* = out;
+                for (0..n) |i| {
+                    const u = std.mem.readInt(u32, t.bytes[i * 4 ..][0..4], .little);
+                    std.mem.writeInt(u16, out[i * 2 ..][0..2], f32ToBf16(u), .little);
+                }
+                return out;
+            } else {
+                const out = try l.w.gpa.alloc(u8, n * 4);
+                owned.* = out;
+                for (0..n) |i| {
+                    const h = std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little);
+                    std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, h) << 16, .little);
+                }
+                return out;
+            }
+        }
+    }
+
     pub fn tensor(l: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: core.safetensors.DType, dims: []const usize) !u64 {
         var buf: [256]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, fmt, args);
         if (l.is_fitq and isFitqManaged(name)) return 0;
-        return l.put((try ck.expect(name, dtype, dims)).bytes);
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| l.w.gpa.free(b);
+        return l.put(try l.fetchBytes(ck, name, dtype, dims, &owned));
+    }
+
+    pub fn tensorRows(l: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: core.safetensors.DType, dims: []const usize, r0: usize, r1: usize) !u64 {
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, fmt, args);
+        if (l.is_fitq and isFitqManaged(name)) return 0;
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| l.w.gpa.free(b);
+        const bytes = try l.fetchBytes(ck, name, dtype, dims, &owned);
+        if (r0 == 0 and r1 == dims[0]) return l.put(bytes);
+        const row_bytes = bytes.len / dims[0];
+        return l.put(bytes[r0 * row_bytes .. r1 * row_bytes]);
+    }
+
+    pub fn tensorCols2d(l: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: core.safetensors.DType, rows_n: usize, cols_n: usize, c0: usize, c1: usize) !u64 {
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, fmt, args);
+        if (l.is_fitq and isFitqManaged(name)) return 0;
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| l.w.gpa.free(b);
+        const bytes = try l.fetchBytes(ck, name, dtype, &.{ rows_n, cols_n }, &owned);
+        if (c0 == 0 and c1 == cols_n) return l.put(bytes);
+        const elem_bytes = bytes.len / (rows_n * cols_n);
+        const out_row = (c1 - c0) * elem_bytes;
+        const tmp = try l.w.gpa.alloc(u8, rows_n * out_row);
+        defer l.w.gpa.free(tmp);
+        for (0..rows_n) |r| {
+            const src_off = (r * cols_n + c0) * elem_bytes;
+            @memcpy(tmp[r * out_row ..][0..out_row], bytes[src_off..][0..out_row]);
+        }
+        return l.put(tmp);
     }
 };
 
@@ -159,17 +228,31 @@ fn checkpointBytes(ck: *const core.Checkpoint) !usize {
 
 /// Load every text tensor (ModelOpt NVFP4/MXFP8 or FITQ 1.0 exact parts; coded parts via loop_fitq.load).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan) !Weights {
-    return loadImpl(gpa, null, d, ck, c, p, null);
+    return loadImpl(gpa, null, d, ck, c, p, null, .{});
 }
 
 /// Load every text tensor plus any directory-backed TFQ3 (`TFPW` v3 + `pw_v3_tables.bin`) expert layers.
 pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, dir: []const u8) !Weights {
-    return loadImpl(gpa, io, d, ck, c, p, dir);
+    return loadImpl(gpa, io, d, ck, c, p, dir, .{});
 }
 
-fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, dir_opt: ?[]const u8) !Weights {
-    if (c.text.loop == null) return error.Inkling2LoopRequired;
+/// Load text tensors sharded for TP rank `tp` (supports unlooped Inkling-2-Small FITQ at tp in {1, 2, 4, 8}).
+pub fn loadWithTp(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, dir: []const u8, tp: config.Tp) !Weights {
+    return loadImpl(gpa, io, d, ck, c, p, dir, tp);
+}
+
+fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, dir_opt: ?[]const u8, tp: config.Tp) !Weights {
+    try tp.validate();
     const is_fitq = ck.records != null;
+    if (c.text.loop == null and !is_fitq) return error.Inkling2LoopRequired;
+    const local_text = try c.text.localText(tp.world);
+    var local_c = c.*;
+    local_c.text = local_text;
+    const local_p = if (tp.world == 1) p else try plan_.build(&local_c.text, blk: {
+        var precs: [config.max_layers]plan_.Precision = undefined;
+        for (0..c.text.layers) |li| precs[li] = p.layers[li].precision;
+        break :blk precs[0..c.text.layers];
+    });
     var any_tfq3 = false;
     if (!is_fitq) for (p.layers[0..c.text.layers]) |layer| {
         switch (layer.precision) {
@@ -181,7 +264,7 @@ fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: 
     if (any_tfq3 and (io_opt == null or dir_opt == null)) return error.UnsupportedExpertFormat;
     const total = try checkpointBytes(ck);
     var arena = try cuda.DeviceBuffer.alloc(d, @max(total, 256));
-    var w: Weights = .{ .gpa = gpa, .c = c.*, .p = p };
+    var w: Weights = .{ .gpa = gpa, .c = local_c, .full_text = c.text, .tp = tp, .local_experts = c.text.experts / tp.world, .p = local_p };
     errdefer w.deinit();
     w.buffers.append(gpa, arena) catch |err| {
         arena.free();
@@ -202,7 +285,7 @@ fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: 
     w.layers = try gpa.alloc(Layer, c.text.layers);
     w.attn_queries = try gpa.alloc(u64, c.text.layers);
     w.mlp_queries = try gpa.alloc(u64, c.text.layers);
-    var l: Loader = .{ .w = &w, .arena = arena, .d = d, .io = io_opt, .dir = dir_opt, .is_fitq = is_fitq };
+    var l: Loader = .{ .w = &w, .arena = arena, .d = d, .io = io_opt, .dir = dir_opt, .is_fitq = is_fitq, .tp = tp };
     try weights.fill(&l, ck, c, p);
     return w;
 }

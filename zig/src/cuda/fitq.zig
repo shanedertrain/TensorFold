@@ -56,9 +56,34 @@ comptime {
     for (codes) |c| std.debug.assert(c.hasVsum() == (fq10Index(c) != null));
 }
 
+var d64_split: ?u32 = null;
+/// hill-climb E03: forced K splits for unsplit 33..64-row halves launches (TF_HC_D64_SPLIT; 0 or 1 = stock).
+fn d64Split() ?u32 {
+    const v = d64_split orelse blk: {
+        const r = @import("sys").environment.read(u32, "TF_HC_D64_SPLIT", 0) catch 0;
+        d64_split = r;
+        break :blk r;
+    };
+    return if (v > 1) v else null;
+}
+
+var dec_q16w8: ?u32 = null;
+/// hill-climb: 16-row-slice q16w8 decode for plain8/t6 at 17..64 rows (TF_HC_DEC_Q16W8; default 1 = q16w8, 0 = stock).
+fn decQ16W8() bool {
+    const v = dec_q16w8 orelse blk: {
+        const r = @import("sys").environment.read(u32, "TF_HC_DEC_Q16W8", 1) catch 0;
+        dec_q16w8 = r;
+        break :blk r;
+    };
+    return v == 1;
+}
+
 fn decShared(ntx: u32) u32 {
     return host.decode_warps * 8 * @as(u32, @min(ntx, 4)) * 128 * 4 + 16;
 }
+
+/// 16-row-slice q16w8 decode: 8 warps x 2 n8 tiles x 128 rows x 4 bytes + flag (65,552 bytes > 48 KiB).
+const dec_q16w8_shared: u32 = 8 * 8 * 2 * 128 * 4 + 16;
 
 fn narrowShared(ntx: u32) u32 {
     return host.narrow_warps * 8 * ntx * 128 * 4 + 16;
@@ -95,6 +120,8 @@ pub const Kernels = struct {
     dec_grid: [codes.len][5][2]u32,
     dec64_fns: [codes.len][2]Function,
     dec64_grid: [codes.len][2]u32,
+    dec_q16w8_fns: [2][2]Function,
+    dec_q16w8_grid: [2][2]u32,
     sk_fns: [codes.len][2]Function,
     sk_grid: [codes.len][2]u32,
     dec4_fns: [fq10s.len][2]Function,
@@ -198,6 +225,15 @@ pub const Kernels = struct {
             if (host.itemFits(k.smem_optin)) try k.item_fns[ci].allowDynamicShared(host.prompt_item_shared);
             k.quarter_fns[ci] = try k.pre_mod.function("tf_fitq_pre4_" ++ @tagName(c));
             try k.quarter_fns[ci].allowDynamicShared(host.prompt_quarter_shared);
+        }
+        // 16-row-slice q16w8 decode for plain8 (0) and t6 (1) at 17..64 rows: V_FULL (0) / V_ACC (1).
+        inline for (.{ "plain8", "t6" }, 0..) |nm, qi| {
+            inline for (.{ "", "_sums" }, 0..) |suffix, v| {
+                const f = try k.dec_mod.function(std.fmt.comptimePrint("tf_fitq_dec_{s}_q16w8{s}", .{ nm, suffix }));
+                if (dec_q16w8_shared > 48 * 1024) try f.allowDynamicShared(dec_q16w8_shared);
+                k.dec_q16w8_fns[qi][v] = f;
+                k.dec_q16w8_grid[qi][v] = k.sms * @max(try f.occupancy(256, dec_q16w8_shared), 1);
+            }
         }
         k.pre_mix2_fn = try k.pre_mod.function("tf_fitq_pre2_mix");
         if (host.itemFits(k.smem_optin)) try k.pre_mix2_fn.allowDynamicShared(host.prompt_item_shared);
@@ -392,6 +428,14 @@ pub const Kernels = struct {
         if (route == .once or (route == .rule and froute != .halves and t == 3 and k.decodesOnceRead(segs))) {
             return launch.launch(k.dec64_fns[ci][v], .{ .grid = .{ .x = k.dec64_grid[ci][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = host.onceReadShared(code) }, s, &a);
         }
+        if (decQ16W8() and (t == 2 or t == 3) and (code == .plain8 or code == .t6) and route != .one and route != .once) {
+            var unsplit = true;
+            for (segs) |sg| unsplit = unsplit and sg.nks == 1;
+            if (unsplit) {
+                const qi: usize = if (code == .plain8) 0 else 1;
+                return launch.launch(k.dec_q16w8_fns[qi][v], .{ .grid = .{ .x = k.dec_q16w8_grid[qi][v], .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = dec_q16w8_shared }, s, &a);
+            }
+        }
         const ntx: u32 = @as(u32, 1) << @intCast(t);
         const total_units: u32 = @intCast(segs[segs.len - 1].unit0 + segs[segs.len - 1].units);
         if (t < 2 and route != .one) {
@@ -410,6 +454,19 @@ pub const Kernels = struct {
             if (fq10Index(code)) |fi| return launch.launch(k.fq10p_fns[fi][t][v], .{ .grid = .{ .x = k.fq10p_grid[fi][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx) }, s, &a);
         }
         if (t == 2 and code == .plain8 and route != .one) return k.p5k.rfk.launchPlain8_4c(s, v, &a);
+        if (t == 3) if (d64Split()) |f| {
+            // hill-climb E03: K-split the 33..64-row halves launch (int32 partials, red.add + arrival counter: same bits)
+            var unsplit = true;
+            for (segs) |sg| unsplit = unsplit and sg.nks == 1;
+            if (unsplit) {
+                var loc: [host.seg_tab]Seg = undefined;
+                @memcpy(loc[0..segs.len], segs);
+                _ = host.plan(loc[0..segs.len], k.sms, f);
+                var b: launch.Args = .{};
+                inline for (.{ try SegTab.of(loc[0..segs.len]), @as(i32, @intCast(segs.len)), @as(i32, @intCast(rows)) }) |x| b.add(x);
+                return launch.launch(k.dec_fns[ci][t][v], .{ .grid = .{ .x = k.dec_grid[ci][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx) }, s, &b);
+            }
+        };
         try launch.launch(k.dec_fns[ci][t][v], .{ .grid = .{ .x = k.dec_grid[ci][t][v], .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = decShared(ntx) }, s, &a);
     }
 

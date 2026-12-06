@@ -1,13 +1,23 @@
 //! CUDA DSpark adapter: committed target taps into per-stream speculative heads.
 const std = @import("std");
 const cuda = @import("cuda");
+const core = @import("core");
+const dspark_fitq = @import("dspark_fitq_cuda.zig");
 const lanes = @import("lanes");
 const dspark = @import("dspark.zig");
 const engine = @import("loop_engine.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
-const prior = [_]f64{ 0.55, 0.45, 0.35 };
+const prior = [_]f64{ 0.78, 0.70, 0.63, 0.57, 0.52, 0.47, 0.42 };
+const loop_fitq = @import("loop_fitq.zig");
+const ops = @import("ops.zig");
+
+fn nowMs() f64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1e6;
+}
 
 const Entry = struct {
     context: dspark.Context,
@@ -26,23 +36,33 @@ pub const Drafter = struct {
     weights: dspark.Weights,
     head: dspark.Head,
     entries: std.AutoHashMapUnmanaged(*Stream, *Entry) = .empty,
+    costs: [8]lanes.config.Cost = undefined,
+    costs_n: usize = 0,
+    step_ms: f64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *engine.Model, kernels: *engine.Kernels, s: cuda.Stream, target_dir: []const u8, dir: []const u8) !*Drafter {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *engine.Model, kernels: *engine.Kernels, s: cuda.Stream, target_dir: []const u8, target_fitq: ?core.fitq.Target, dir: []const u8) !*Drafter {
         const out = try gpa.create(Drafter);
         errdefer gpa.destroy(out);
-        const mtp = target.w.c.mtp orelse return error.DSparkNotConfigured;
-        if (mtp.layers != 3 or mtp.q_heads != 24 or mtp.kv_heads != 8 or mtp.head_dim != 128 or
-            mtp.inter != dspark.inter or mtp.window != 1024 or mtp.block != dspark.rows or
-            mtp.rank != dspark.rank or mtp.rope_theta != 1e6 or mtp.taps_n != dspark.taps.len or
-            !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &dspark.taps) or
-            !mtp.local[0] or mtp.local[1] or !mtp.local[2])
-            return error.UnsupportedDSparkConfig;
+        const g = try dspark.Geometry.fromConfig(&target.w.c);
         const d = target.d;
-        var weights = try dspark.load(gpa, io, d, target_dir, dir, target.w.c.text.vocab, target.w.c.text.unpadded_vocab);
+        const use_fitq = target.w.fitq != null and target.fitq != null and kernels.fitq != null;
+        const coded = try dspark_fitq.isFitqDir(io, dir);
+        var weights = if (coded)
+            try dspark_fitq.loadFitq(gpa, io, d, s, &kernels.fitq.?.fitq, g, dir, target_fitq)
+        else
+            try dspark.load(gpa, io, d, g, target_dir, dir, target.w.c.text.vocab, target.w.c.text.unpadded_vocab, use_fitq);
+        std.log.info("inkling2 DSpark CUDA: loaded {s} (lin={s}, layers={d}, hidden={d}, taps={d})", .{ dir, weights.code_name, g.layers, g.hidden, g.taps_n });
         errdefer weights.deinit(gpa);
         var lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10);
         errdefer lane.unload();
-        const head = try dspark.Head.init(gpa, d, &weights, &kernels.draft.?, &kernels.glue, .{ .w = target.w, .lane = &lane, .unembed = weights.unembed }, target.context);
+        const head = try dspark.Head.init(gpa, d, &weights, &kernels.draft.?, &kernels.glue, .{
+            .w = target.w,
+            .lane = &lane,
+            .unembed = weights.unembed,
+            .fitq_k = if (use_fitq) &kernels.fitq.?.fitq else null,
+            .loop_k = &kernels.loop,
+            .fitq_s = if (use_fitq) &target.fitq.? else null,
+        }, target.context);
         out.* = .{
             .gpa = gpa,
             .target = target,
@@ -57,6 +77,14 @@ pub const Drafter = struct {
         // A Head points at the owners, not the temporary values from load.
         out.head.w = &out.weights;
         out.head.t.lane = &out.lane;
+        try out.warm();
+        const w1 = if (out.costs_n > 0) out.costs[0].ms else 0;
+        const w4 = if (out.costs_n > 2) out.costs[2].ms else 0;
+        const w8 = if (out.costs_n > 3) out.costs[3].ms else 0;
+        const w_last = if (out.costs_n > 0) out.costs[out.costs_n - 1] else lanes.config.Cost{ .width = 0, .ms = 0 };
+        std.log.info("inkling2 DSpark CUDA: calibrated w1={d:.2}ms, w4={d:.2}ms, w8={d:.2}ms, w{d}={d:.2}ms, block={d:.2}ms (step={d:.2}ms)", .{
+            w1, w4, w8, w_last.width, w_last.ms, out.step_ms * @as(f64, @floatFromInt(out.defaultDepth())), out.step_ms,
+        });
         return out;
     }
 
@@ -94,20 +122,91 @@ pub const Drafter = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn tapsFn(_: *anyopaque) []const u32 {
-        return &dspark.taps;
+    fn tapsFn(ptr: *anyopaque) []const u32 {
+        const out = cast(ptr);
+        return out.weights.g.taps[0..out.weights.g.taps_n];
+    }
+
+    fn defaultDepth(out: *const Drafter) u32 {
+        const def_depth: u32 = if (out.weights.g.hidden > 2304) 7 else 2;
+        const env_depth: u32 = if (std.c.getenv("TF_INKLING2_DSPARK_DEPTH")) |raw|
+            std.fmt.parseInt(u32, std.mem.span(raw), 10) catch def_depth
+        else
+            def_depth;
+        return @max(1, @min(dspark.depth, env_depth));
+    }
+
+    fn warm(out: *Drafter) !void {
+        const saved_slot = out.target.slot;
+        out.target.slot = 0;
+        defer out.target.slot = saved_slot;
+        var ids: [engine.round_rows]u32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
+        const warm_rows = @min(@as(usize, 16), out.target.context);
+        try out.target.reset(out.s);
+        try out.target.forward(out.kernels, out.s, ids[0..warm_rows], 0, 0, warm_rows, false);
+        try out.s.synchronize();
+        const widths = [_]usize{ 1, 2, 4, 8, 16, 32, 64 };
+        out.costs_n = 0;
+        for (widths) |rows| {
+            if (rows > out.target.context) break;
+            const heads = @min(rows, engine.window_rows);
+            const rec = rows > 1 and rows <= dspark.rows;
+            const warmup: usize = if (rows <= engine.window_rows) 3 else 1;
+            const reps: usize = if (rows <= engine.window_rows) 5 else 3;
+            var samples: [5]f64 = undefined;
+            for (0..warmup + reps) |attempt| {
+                try out.target.reset(out.s);
+                try out.s.synchronize();
+                const t0 = nowMs();
+                try out.target.forward(out.kernels, out.s, ids[0..rows], 0, 0, heads, rec);
+                if (rows > heads) {
+                    const extra = rows - heads;
+                    const t = out.target.w.c.text;
+                    if (out.target.w.fitq) |*fw| {
+                        try loop_fitq.forwardUnembed(&out.kernels.fitq.?.fitq, &out.kernels.glue, &out.kernels.loop, out.s, &out.target.fitq.?, fw.unembed, out.target.s.hidden, out.target.s.logits, extra, t.vocab, t.unpadded_vocab, t.hidden);
+                    } else {
+                        try ops.rowdot(&out.kernels.glue, out.s, out.target.s.hidden, out.target.w.unembed, out.target.s.logits, extra, t.unpadded_vocab, t.hidden, false, false);
+                    }
+                }
+                try out.s.synchronize();
+                if (attempt >= warmup) samples[attempt - warmup] = nowMs() - t0;
+            }
+            std.mem.sort(f64, samples[0..reps], {}, std.sort.asc(f64));
+            const ms = samples[reps / 2];
+            out.costs[out.costs_n] = .{ .width = @intCast(rows), .ms = ms };
+            out.costs_n += 1;
+        }
+        try out.target.reset(out.s);
+        // Time one graphed draft block at defaultDepth on a scratch context
+        var ctx = try dspark.Context.init(out.d, out.weights.g, @min(out.context, 1024));
+        defer ctx.deinit();
+        ctx.from = 0;
+        ctx.end = 1;
+        const d_k = out.defaultDepth();
+        var picks: [dspark.rows]u32 = undefined;
+        var block_ms: f64 = 0;
+        for (0..4) |attempt| {
+            const t0 = nowMs();
+            try out.head.draftMany(out.s, &.{&ctx}, &.{1000}, d_k, &picks);
+            if (attempt == 3) block_ms = nowMs() - t0;
+        }
+        out.head.graphs.clear();
+        out.step_ms = block_ms / @as(f64, @floatFromInt(d_k));
     }
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const out = cast(ptr);
         return .{
-            .depth = 2, // longer shared verification windows spend more target work on rejected proposals
-            .step_ms = 0,
+            .depth = out.defaultDepth(),
+            .step_ms = out.step_ms,
             .prior = &prior,
-            .plain_guard = false,
-            .fixed_block = true,
+            .plain_guard = true,
+            .plain_streams = 4,
+            .fixed_block = false,
             .batched = true,
-            .stream_bytes = 2 * (@as(usize, 2 * dspark.local_ring) + dspark.globalRing(out.context)) * dspark.kv * 2 + dspark.hidden * 2,
+            .stream_bytes = out.weights.g.streamBytes(out.context),
+            .window_costs = out.costs[0..out.costs_n],
         };
     }
 
@@ -117,7 +216,7 @@ pub const Drafter = struct {
         if (out.entries.count() >= engine.max_slots) return error.Inkling2TooManyStreams;
         const entry = try out.gpa.create(Entry);
         errdefer out.gpa.destroy(entry);
-        entry.* = .{ .context = try dspark.Context.init(out.d, out.context) };
+        entry.* = .{ .context = try dspark.Context.init(out.d, out.weights.g, out.context) };
         errdefer entry.context.deinit();
         try out.entries.put(out.gpa, stream, entry);
     }
@@ -137,7 +236,7 @@ pub const Drafter = struct {
             const entry = out.entries.get(item.stream) orelse return error.DraftStreamUnknown;
             const f = item.features;
             if (item.rows != null or f.ready != .none or f.space != .device or f.dtype != .bf16 or
-                f.row_bytes != dspark.taps.len * dspark.hidden * 2 or f.rows == 0 or f.rows != item.follow.len)
+                f.row_bytes != out.weights.g.taps_n * out.weights.g.hidden * 2 or f.rows == 0 or f.rows != item.follow.len)
                 return error.DraftFeaturesUnsupported;
             try out.head.absorb(out.s, &entry.context, f.buffer + f.offset, item.start, f.rows);
             entry.count = 0;

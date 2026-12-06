@@ -69,6 +69,9 @@ pub const Kernels = struct {
     mix_rot256_p4: cuda.Function,
     mix_rot_multi256_p4: cuda.Function,
     act_rot128_8: cuda.Function,
+    act_rot64_8_288: cuda.Function,
+    act_rot128_8_288: cuda.Function,
+    act_rot256_8_288: cuda.Function,
     act_rot128_8_p5: cuda.Function,
     act_rot128_8_pf_p5: cuda.Function,
     rms_rot_multi256_p5: cuda.Function,
@@ -100,6 +103,9 @@ pub const Kernels = struct {
             .mix_rot256_p4 = try mod.function("tf_ink2_fitq_mix_rot256_p4"),
             .mix_rot_multi256_p4 = try mod.function("tf_ink2_fitq_mix_rot_multi256_p4"),
             .act_rot128_8 = try mod.function("tf_ink2moe_act_rot128_8"),
+            .act_rot64_8_288 = try mod.function("tf_ink2moe_act_rot64_8_288"),
+            .act_rot128_8_288 = try mod.function("tf_ink2moe_act_rot128_8_288"),
+            .act_rot256_8_288 = try mod.function("tf_ink2moe_act_rot256_8_288"),
             .act_rot128_8_p5 = try mod.function("tf_ink2moe_act_rot128_8_p5"),
             .act_rot128_8_pf_p5 = try mod.function("tf_ink2moe_act_rot128_8_pf_p5"),
             .rms_rot_multi256_p5 = try mod.function("tf_ink2_fitq_rms_rot_multi256_p5"),
@@ -168,12 +174,31 @@ pub fn runCombineConvF32(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64,
     try cuda.launch.launch(k.combine_conv_f32, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((hidden + 255) / 256) }, .block = .{ .x = 64 } }, s, &a);
 }
 
-pub const ActRotCtx = struct { fk: *const Kernels, gc: f32, uc: f32, p5_opt: bool = false };
+pub const ActRotCtx = struct { fk: *const Kernels, gc: f32, uc: f32, p5_opt: bool = false, rot_in: u32 = 128 };
 
 pub fn actRotCb(ctx_ptr: *const anyopaque, s: cuda.Stream, gu: u64, isign: u64, sidx: u64, sstride: u32, xdn: fq.host.Rows, rows: u32, width: u32) anyerror!void {
     const c: *const ActRotCtx = @ptrCast(@alignCast(ctx_ptr));
+    if (width == 2304) return runActRot288(c.fk, s, gu, width, c.gc, c.uc, isign, sidx, sstride, xdn, rows, c.rot_in);
     if (c.p5_opt and width == 1152) return runActRot128P5(c.fk, s, gu, width, c.gc, c.uc, isign, sidx, sstride, xdn, rows);
     return runActRot128(c.fk, s, gu, width, c.gc, c.uc, isign, sidx, sstride, xdn, rows);
+}
+
+pub fn runActRot288(k: *const Kernels, s: cuda.Stream, gu: u64, width: u32, gc: f32, uc: f32, isign: u64, sidx: u64, sstride: u32, xdn: fq.host.Rows, rows: u32, rot_in: u32) !void {
+    if (rows == 0) return;
+    var a: cuda.Args = .{};
+    a.add(gu);
+    a.add(@as(i32, @intCast(width)));
+    a.add(gc);
+    a.add(uc);
+    a.add(isign);
+    a.add(sidx);
+    a.add(@as(i32, @intCast(sstride)));
+    a.add(xdn.xq);
+    a.add(@as(i32, @intCast(xdn.ldx)));
+    a.add(xdn.amax);
+    a.add(xdn.sum);
+    const fn_k = if (rot_in == 256) k.act_rot256_8_288 else if (rot_in == 64) k.act_rot64_8_288 else k.act_rot128_8_288;
+    try cuda.launch.launch(fn_k, .{ .grid = .{ .x = rows }, .block = .{ .x = 288 } }, s, &a);
 }
 
 pub fn runActRot128P5(k: *const Kernels, s: cuda.Stream, gu: u64, width: u32, gc: f32, uc: f32, isign: u64, sidx: u64, sstride: u32, xdn: fq.host.Rows, rows: u32) !void {
@@ -249,6 +274,16 @@ pub fn attnSameFuseSign(sc: *const loop_fitq.Scratch, layer_idx: usize, h: usize
     const idx = lt.attn_same orelse return null;
     const t = sc.dense.at(idx);
     if (t.count == 0 or !t.l[0].produce or t.l[0].k != h or t.l[0].rot_in != 256) return null;
+    return t.l[0].isign;
+}
+
+pub fn attnSameFuseSign512(sc: *const loop_fitq.Scratch, layer_idx: usize, h: usize) ?u64 {
+    if (!fd.optOn() or h != 4608) return null;
+    const lt = sc.layer_tables[layer_idx];
+    if (!lt.same_single_sign) return null;
+    const idx = lt.attn_same orelse return null;
+    const t = sc.dense.at(idx);
+    if (t.count == 0 or !t.l[0].produce or t.l[0].k != h or t.l[0].rot_in != 512) return null;
     return t.l[0].isign;
 }
 

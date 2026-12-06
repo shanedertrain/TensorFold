@@ -21,6 +21,14 @@ pub const Multi = struct {
     name: []const u8 = "RoCE", // the wire as the startup line names it
 };
 
+/// Optional direct P2P wire for small in-place BF16 all-reduces (e.g. one-host CUDA IPC mailbox).
+pub const SumWire = struct {
+    ctx: *anyopaque,
+    fits: *const fn (ctx: *anyopaque, bytes: usize) bool,
+    sum_bf16: *const fn (ctx: *anyopaque, s: abi.Stream, ptr: abi.DevicePtr, count: usize) anyerror!void,
+    deinit: *const fn (ctx: *anyopaque) void,
+};
+
 pub const Group = struct {
     lib: nccl.Library,
     comm: nccl.Comm,
@@ -29,6 +37,7 @@ pub const Group = struct {
     aborted: std.atomic.Value(bool) = .init(false),
     fast: ?*roce.Gather = null, // the ranks' small all-gathers by RoCE writes (openRoce), when every rank brought it up
     multi: ?Multi = null, // a borrowed wire for small all-gathers (Multi), set once every rank's probe agreed
+    sum_wire: ?SumWire = null,
 
     /// Rank `rank` of `world` (NCCL opened at run time; NCCL_COMM_ID names rank 0's address, every rank the same).
     pub fn open(d: *const driver.Driver, rank: usize, world: usize) !Group {
@@ -60,6 +69,8 @@ pub const Group = struct {
         g.fast = null;
         if (g.multi) |m| m.deinit(m.ctx);
         g.multi = null;
+        if (g.sum_wire) |sw| sw.deinit(sw.ctx);
+        g.sum_wire = null;
     }
 
     /// Once only, and never after an abort: an owner's unwind and its abort share `aborted`.
@@ -93,6 +104,17 @@ pub const Group = struct {
         if (g.fast) |f| if (f.fits(bytes)) return f.gather(s.handle, mine, all, bytes);
         if (g.multi) |m| if (m.fits(m.ctx, bytes)) return m.gather(m.ctx, s.handle, mine, all, bytes);
         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+    }
+
+    /// In-place BF16 sum all-reduce of `count` elements at `ptr`, on `s`.
+    pub fn allReduceBf16Sum(g: *const Group, s: Stream, ptr: u64, count: usize) !void {
+        if (g.sum_wire) |sw| if (sw.fits(sw.ctx, count * 2)) return sw.sum_bf16(sw.ctx, s.handle, ptr, count);
+        try g.call(g.lib.api.ncclAllReduce(ptr, ptr, count, .bf16, .sum, g.comm, s.handle), "ncclAllReduce");
+    }
+
+    /// Broadcast `bytes` at `ptr` from `root` to every rank in the group, on `s`.
+    pub fn broadcast(g: *const Group, s: Stream, ptr: u64, bytes: usize, root: usize) !void {
+        try g.call(g.lib.api.ncclBroadcast(ptr, ptr, bytes, .u8, @intCast(root), g.comm, s.handle), "ncclBroadcast");
     }
 
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
