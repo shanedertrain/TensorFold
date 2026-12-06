@@ -32,10 +32,12 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
             try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
             const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
             try self.projectHead(out, n);
-            row0 = 0;
-            for (self.lanes) |l| {
-                try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
-                row0 += l.rows;
+            if (self.hooks.head_pick == 0 and self.hooks.head_topk_k == 0) {
+                row0 = 0;
+                for (self.lanes) |l| {
+                    try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
+                    row0 += l.rows;
+                }
             }
             if (logits_host) |lh| {
                 try self.complete();
@@ -43,8 +45,32 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
                 try cuda.memory.download(d, out + (n - 1) * vocab * 2, std.mem.sliceAsBytes(lh)[0 .. vocab * 2]);
             }
         },
+        .lasts => {
+            // each lane that ends its prompt: its last row's streams, sums, gates and MoE s.slots moved down to the nex
+            const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
+            var k: usize = 0;
+            var row0: usize = 0;
+            for (self.lanes) |l| {
+                row0 += l.rows;
+                if (!l.last) continue;
+                const r = row0 - 1;
+                if (r != k) {
+                    try self.copy(s.h + k * wide * 2, s.h + r * wide * 2, wide * 2);
+                    try self.copy(s.pss + k * pss_n * 4, s.pss + r * pss_n * 4, pss_n * 4);
+                    try self.copy(s.inj + k * streams * 2, s.inj + r * streams * 2, streams * 2);
+                    try self.copy(s.y + k * s.slots * dims * 4, s.y + r * s.slots * dims * 4, s.slots * dims * 4);
+                    try self.copy(s.wts + k * s.slots * 4, s.wts + r * s.slots * 4, s.slots * 4);
+                    if (self.pending_f32) try self.copy(s.moe_f32 + k * dims * 4, s.moe_f32 + r * dims * 4, dims * 4);
+                }
+                k += 1;
+            }
+            if (k == 0) return error.UnexpectedTensor;
+            try self.writeback(0, k);
+            try self.readout(self.m.mixer, 0, k);
+            try self.projectHead(out, k);
+        },
         .last => {
-            // the last row's streams, sums, gates and MoE slots moved to row 0, which keeps 16-byte alignment
+            // the last row's streams, sums, gates and MoE s.slots moved to row 0, which keeps 16-byte alignment
             const r = n - 1;
             if (self.hooks.streams != 0) {
                 // every row written back and kept, then the last row's streams and sums at row 0
@@ -77,6 +103,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
 /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
 pub fn projectHead(self: anytype, out: u64, n: usize) !void {
     const s = self.s;
+    if (self.m.head.fitq != null) return @import("cuda_fitq_pass.zig").head(self, self.m.head, out, n);
     if (self.m.head.n == vocab) {
         _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
         return;

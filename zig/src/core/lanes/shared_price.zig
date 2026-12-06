@@ -1,15 +1,18 @@
-//! Exact-count, exact-mode shared prices: an independent plain option alongside the existing drafted curve.
+//! Exact-count, context-bucketed, exact-mode shared prices: an independent plain option alongside the drafted curve.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ctx = @import("ctx_bucket.zig");
 pub const every: u64 = 64;
+pub const re_every: u64 = 2;
 pub const stale: u64 = 256;
 const Point = struct { residual: f64, rows: f64, head: f64 = 0, at: u64 };
 const Bucket = struct {
     streams: usize,
+    ctx_bucket: u8 = 0,
     sampled: bool,
     rounds: u64 = 0,
     last_probe: u64 = 0,
-    trials: u64 = 0, // completed all-plain trials, the first of them a warm-up
+    trials: u64 = 0, // completed all-plain trials, the first of them a warm-up when no context bucket is calibrated yet
     plain: ?Point = null,
     draft: ?Point = null,
 };
@@ -22,38 +25,89 @@ pub const Prices = struct {
         p.buckets.deinit(a);
     }
 
-    fn find(p: *const Prices, streams: usize, sampled: bool) ?usize {
-        for (p.buckets.items, 0..) |b, i| if (b.streams == streams and b.sampled == sampled) return i;
+    fn find(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool) ?usize {
+        for (p.buckets.items, 0..) |b, i| {
+            if (b.streams == streams and b.ctx_bucket == ctx_bucket and b.sampled == sampled) return i;
+        }
         return null;
     }
 
-    fn get(p: *Prices, a: Allocator, streams: usize, sampled: bool) !*Bucket {
-        if (p.find(streams, sampled)) |i| return &p.buckets.items[i];
-        try p.buckets.append(a, .{ .streams = streams, .sampled = sampled });
+    fn get(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !*Bucket {
+        if (p.find(streams, ctx_bucket, sampled)) |i| return &p.buckets.items[i];
+        try p.buckets.append(a, .{ .streams = streams, .ctx_bucket = ctx_bucket, .sampled = sampled });
         return &p.buckets.items[p.buckets.items.len - 1];
     }
 
-    /// Missing/stale plain prices earn a trial on round 64, then at least 64 completed rounds apart.
+    fn hasCalibrated(p: *const Prices, streams: usize, sampled: bool) bool {
+        for (p.buckets.items) |b| {
+            if (b.streams == streams and b.sampled == sampled and b.plain != null) return true;
+        }
+        return false;
+    }
+
+    fn nearestCalibrated(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, block: bool) ?*const Bucket {
+        if (p.find(streams, ctx_bucket, sampled)) |i| {
+            const exact = &p.buckets.items[i];
+            if (exact.plain != null) {
+                if (block) if (exact.draft) |v| if (exact.rounds -| v.at >= stale) return null;
+                return exact;
+            }
+        }
+        var best: ?*const Bucket = null;
+        var best_dist: u8 = std.math.maxInt(u8);
+        for (p.buckets.items) |*b| {
+            if (b.streams != streams or b.sampled != sampled or b.plain == null) continue;
+            if (block) if (b.draft) |v| if (b.rounds -| v.at >= stale) continue;
+            const d = ctx.distance(b.ctx_bucket, ctx_bucket);
+            if (d < best_dist or (d == best_dist and best != null and b.ctx_bucket < best.?.ctx_bucket)) {
+                best_dist = d;
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    /// Missing/stale plain prices earn a trial on round 64 (or fast on a new context bucket after warm-up).
     pub fn due(p: *Prices, a: Allocator, streams: usize, sampled: bool) !bool {
-        const b = try p.get(a, streams, sampled);
+        return p.dueFor(a, streams, 0, sampled);
+    }
+
+    pub fn dueFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !bool {
+        const warm = p.hasCalibrated(streams, sampled);
+        const b = try p.get(a, streams, ctx_bucket, sampled);
         const next = b.rounds +| 1;
         const old = if (b.plain) |v| next -| v.at >= stale else true;
-        return old and next -| b.last_probe >= every;
+        const fast = b.plain == null and b.trials < 2 and warm;
+        const gap = if (fast) re_every else every;
+        return old and next -| b.last_probe >= gap;
     }
 
     /// Spend the trial's spacing when it is selected, even if its forward width cannot be measured.
     pub fn probed(p: *Prices, a: Allocator, streams: usize, sampled: bool) !void {
-        const b = try p.get(a, streams, sampled);
+        return p.probedFor(a, streams, 0, sampled);
+    }
+
+    pub fn probedFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, sampled: bool) !void {
+        const b = try p.get(a, streams, ctx_bucket, sampled);
         b.last_probe = b.rounds +| 1;
     }
 
     /// No drafting round moves the plain point; a count's first plain trial is a warm-up, each later one replaces it.
     pub fn observe(p: *Prices, a: Allocator, streams: usize, rows: u64, residual: f64, sampled: bool, plain: bool, calibration: bool) !void {
-        return p.observeHead(a, streams, rows, residual, 0, sampled, plain, calibration, false);
+        return p.observeHeadFor(a, streams, 0, rows, residual, 0, sampled, plain, calibration, false);
+    }
+
+    pub fn observeFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, rows: u64, residual: f64, sampled: bool, plain: bool, calibration: bool) !void {
+        return p.observeHeadFor(a, streams, ctx_bucket, rows, residual, 0, sampled, plain, calibration, false);
     }
 
     pub fn observeHead(p: *Prices, a: Allocator, streams: usize, rows: u64, residual: f64, head: f64, sampled: bool, plain: bool, calibration: bool, block: bool) !void {
-        const b = try p.get(a, streams, sampled);
+        return p.observeHeadFor(a, streams, 0, rows, residual, head, sampled, plain, calibration, block);
+    }
+
+    pub fn observeHeadFor(p: *Prices, a: Allocator, streams: usize, ctx_bucket: u8, rows: u64, residual: f64, head: f64, sampled: bool, plain: bool, calibration: bool, block: bool) !void {
+        const warm = p.hasCalibrated(streams, sampled);
+        const b = try p.get(a, streams, ctx_bucket, sampled);
         b.rounds +|= 1;
         if (calibration) b.last_probe = b.rounds;
         const trial = calibration and plain and rows == streams;
@@ -61,7 +115,7 @@ pub const Prices = struct {
         if (!std.math.isFinite(residual)) return;
         const point: Point = .{ .residual = residual, .rows = @floatFromInt(rows), .head = head, .at = b.rounds };
         if (trial) {
-            if (b.trials > 1) b.plain = point;
+            if (b.trials > 1 or warm) b.plain = point;
         } else if (plain and rows == streams) {
             blend(&b.plain, point);
         } else if (rows > streams) {
@@ -72,18 +126,24 @@ pub const Prices = struct {
 
     /// Until a plain round is measured, leave the existing allocator and its draft ranking in charge.
     pub fn blockPrice(p: *const Prices, streams: usize, sampled: bool, fixed: f64, head: f64, row: f64) ?Price {
-        const b = p.buckets.items[p.find(streams, sampled) orelse return null];
-        const plain = b.plain orelse return null;
+        return p.blockPriceFor(streams, 0, sampled, fixed, head, row);
+    }
+
+    pub fn blockPriceFor(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, fixed: f64, head: f64, row: f64) ?Price {
+        const b = p.nearestCalibrated(streams, ctx_bucket, sampled, true) orelse return null;
+        const plain = b.plain.?;
         const draft = b.draft;
-        // A stale block observation cannot suppress the existing allocator's next positive probe forever.
-        if (draft) |v| if (b.rounds -| v.at >= stale) return null;
         return .{ .plain = plain.residual, .fixed = if (draft) |v| v.residual else fixed, .row = row, .head = if (draft) |v| v.head else head };
     }
 
     /// Copy and chained-head models keep the measured row feedback, with head steps priced separately.
     pub fn price(p: *const Prices, streams: usize, sampled: bool, row: f64) ?Price {
-        const b = p.buckets.items[p.find(streams, sampled) orelse return null];
-        const plain = b.plain orelse return null;
+        return p.priceFor(streams, 0, sampled, row);
+    }
+
+    pub fn priceFor(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, row: f64) ?Price {
+        const b = p.nearestCalibrated(streams, ctx_bucket, sampled, false) orelse return null;
+        const plain = b.plain.?;
         var out: Price = .{ .plain = plain.residual, .fixed = plain.residual, .row = row };
         if (b.draft) |draft| if (draft.rows > plain.rows) {
             out.row = @max(0, (draft.residual - plain.residual) / (draft.rows - plain.rows));
@@ -107,7 +167,8 @@ pub fn calibrate(e: anytype, plans: anytype) !bool {
         e.trim != null or plans.len < 2 or e.cfg.shared_costs.empty()) return false;
     for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0) return false;
     const sampled = @import("windows.zig").anySampled(plans);
-    if (!try e.rule.shared_price.due(e.gpa, plans.len, sampled)) return false;
-    try e.rule.shared_price.probed(e.gpa, plans.len, sampled);
+    const bucket = ctx.ofPlans(plans);
+    if (!try e.rule.shared_price.dueFor(e.gpa, plans.len, bucket, sampled)) return false;
+    try e.rule.shared_price.probedFor(e.gpa, plans.len, bucket, sampled);
     return true;
 }

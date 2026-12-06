@@ -2,7 +2,7 @@
 namespace gdn_fused {
 using namespace fn_gdn;
 constexpr int STEPS = 16, TPR = 2, CH = 256, PR = 128, THREADS = CH + PR;
-constexpr int ROW = (DK + DK + DV) * 4 + 16;                                  // gdn_tpr::Stage's row: k, q, v, g, beta
+constexpr int ROW = (DK + DK + DV) * 4 + 16;                                  // a step's row: k, q, the head's v, g, beta
 constexpr int STAGE = STEPS * ROW;
 constexpr int SMEM = 2 * STAGE + 2 * STEPS * DV * 4 + STEPS * 2 * DK * 4 + STEPS * 4;
 
@@ -145,7 +145,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
         load_rows<NK, NV>(P, cs, r0, n, ch, hv, p, in);
         front_rows(in, w, nea, dtb, n, p, stage + (bi & 1) * STAGE, xb);
     };
-    // the chain's registers (gdn_tpr::chain<NK, NV, 2, 16>'s)
+    // the chain's registers (gdn_tpr::chain's, two threads a row)
     constexpr int L = 32 / TPR;
     const int row = threadIdx.x / TPR, t = threadIdx.x % TPR;
     const size_t sbase = (size_t)hv * DV * DK + (size_t)row * DK;

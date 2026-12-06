@@ -85,7 +85,7 @@ pub const Draft = struct {
     best: cuda.DeviceBuffer,
     /// Before a window: each DeltaNet layer's conv window and (from the pass) projection rows; the n-gram tail.
     saved: cuda.DeviceBuffer,
-    /// A window's DeltaNet end states: swapped in when every row is kept, else the kept rows replay on the sequence's.
+    /// Without a log, a window's DeltaNet end states: swapped in when every row is kept, else the kept rows replay on
     spare: [linear_n]cuda.DeviceBuffer = undefined,
     /// Where `saved` holds each piece and how large the spares are, at the model's heads (its sequence's).
     layout: Layout,
@@ -108,8 +108,15 @@ pub const Draft = struct {
     best_ahead: bool = false,
     /// TF_FLASHNEXT_GRAPH_TAIL: the verify queued that reduction after its pass, so draws skips its own.
     best_queued: bool = false,
+    /// It holds the MTP head's cache (kc .. pooled); false: DFlash2 drafts, the windows alone (initWindows).
+    has_head: bool = true,
 
-    /// `saved`'s pieces and the spares' size at the model's heads: conv windows, projection rows, tail, n-gram rows.
+    /// This draft as the prompt cache's kept states take it: with the head's cache rows, or none to keep (DFlash2).
+    pub fn headState(d: *Draft) ?*Draft {
+        return if (d.has_head) d else null;
+    }
+
+    /// `saved`'s pieces and a spare state's size at the model's heads: conv windows, projection rows, tail, n-gram rows
     pub const Layout = struct {
         heads: Heads,
         /// The window rows it holds, the load's mtp.bufferRows(): saved's rows, a window's scores and best values.
@@ -141,9 +148,14 @@ pub const Draft = struct {
     /// Device bytes `init(cap, draft_n, rows, h)` allocates: the head's cache at full KV rows, the rest at `h`.
     pub fn bytes(cap: usize, draft_n: usize, rows: usize, h: Heads) usize {
         const l = Layout.of(h);
-        const head = 2 * sizes.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+        const head = 2 * prompt.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
-        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
+        return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * spareBytes(l) + log;
+    }
+
+    /// A spare state's bytes: none with the pending-row log (a window kept whole leaves its rows pending).
+    fn spareBytes(l: Layout) usize {
+        return if (late()) 0 else l.state;
     }
 
     /// Drafting streams keep a partly kept window's DeltaNet rows pending (set at load; TF_FLASHNEXT_KEEP_LATE=0: off).
@@ -167,9 +179,9 @@ pub const Draft = struct {
         return log_ctl_bytes + linear_n * layer_log_bytes;
     }
 
-    /// A partly kept window's rows join the pending ones; past late_store the chain stored its state, so they restart.
+    /// A partly kept window's rows join the pending ones; past lateStore the chain stored its state, so they restart.
     pub fn keptLate(d: *Draft, kept: usize) void {
-        if (d.pending > batch.late_store) {
+        if (d.pending > batch.lateStore()) {
             d.log_first = @intCast((d.log_first + d.pending) % batch.late_rows);
             d.pending = @intCast(kept);
         } else d.pending += @intCast(kept);
@@ -177,16 +189,45 @@ pub const Draft = struct {
 
     /// A head cache of `cap` entries; `rows` the widest prompt chunk whose streams it keeps; `h` the model's heads.
     pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads) !Draft {
+        return make(gpa, driver, stream, cap, draft_n, rows, h, true);
+    }
+
+    /// A drafted stream's window buffers for another drafter (DFlash2): no head cache, the window's streams only.
+    pub fn initWindows(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, h: Heads) !Draft {
+        return make(gpa, driver, stream, cap, draft_n, mtp.bufferRows(), h, false);
+    }
+
+    /// Device bytes `initWindows` allocates: init's without the head's cache, its streams a window's.
+    pub fn windowBytes(draft_n: usize, h: Heads) usize {
+        return bytes(0, draft_n, mtp.bufferRows(), h);
+    }
+
+    /// The head's cache of `cap` entries into `d`, or none: empty buffers (zeroHead clears them once queued).
+    fn headCache(d: *Draft, driver: *cuda.Driver, cap: usize, head: bool) !void {
+        const none: cuda.DeviceBuffer = .{ .d = driver, .ptr = 0, .len = 0 };
+        d.has_head = head;
+        d.kc = if (head) try cuda.DeviceBuffer.alloc(driver, prompt.kvBytes(cap, head_heads)) else none;
+        errdefer d.kc.free();
+        d.vc = if (head) try cuda.DeviceBuffer.alloc(driver, prompt.kvBytes(cap, head_heads)) else none;
+        errdefer d.vc.free();
+        d.ikc = if (head) try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap)) else none;
+        errdefer d.ikc.free();
+        d.pooled = if (head) try cuda.DeviceBuffer.alloc(driver, sizes.pooledBytes(cap)) else none;
+    }
+
+    /// The head's cache zeroed on the compute stream, ahead of the passes that read it (nothing without one).
+    fn zeroHead(d: *const Draft, stream: cuda.Stream) !void {
+        for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
+    }
+
+    fn make(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, head: bool) !Draft {
         const l: Layout = .of(h);
         var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
-        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
-        errdefer d.kc.free();
-        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
-        errdefer d.vc.free();
-        d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
-        errdefer d.ikc.free();
-        d.pooled = try cuda.DeviceBuffer.alloc(driver, sizes.pooledBytes(cap));
+        try d.headCache(driver, cap, head);
         errdefer d.pooled.free();
+        errdefer d.ikc.free();
+        errdefer d.vc.free();
+        errdefer d.kc.free();
         d.streams = try cuda.DeviceBuffer.alloc(driver, d.rows_cap * wide * 2);
         errdefer d.streams.free();
         d.out = try cuda.DeviceBuffer.alloc(driver, wide * 2);
@@ -203,12 +244,11 @@ pub const Draft = struct {
         errdefer if (d.log) |*b| b.free();
         var made: usize = 0;
         errdefer for (d.spare[0..made]) |*b| b.free();
-        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, d.layout.state);
+        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, spareBytes(d.layout));
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         errdefer gpa.free(d.host);
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
-        // zeroed on the compute stream, ahead of the passes that read them
-        for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
+        try d.zeroHead(stream);
         d.point();
         return d;
     }
@@ -220,23 +260,20 @@ pub const Draft = struct {
         const rows_cap = @max(rows, l.rows);
         var n: usize = 0;
         for ([_]usize{ rows_cap * wide * 2, wide * 2, l.rows * vocab * 2, draft_n * 2, bestBytes(l.rows), l.saved, if (late()) logBytes() else 0 }) |x| n += a(usize, x, 256);
-        return n + linear_n * a(usize, l.state, 256);
+        return n + linear_n * a(usize, spareBytes(l), 256);
     }
 
-    /// init's draft whose fixed-size buffers (partsBytes) are zeroed views of `block`; its caches allocated as init's.
-    pub fn initParts(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer) !Draft {
+    /// init's draft whose fixed-size buffers (partsBytes) are zeroed views of `block`; its caches allocated as init's
+    pub fn initParts(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer, head: bool) !Draft {
         const bytes_in = partsBytes(draft_n, rows, h);
         if (block.len < bytes_in) return error.FlashNextRunTooShort;
         const l: Layout = .of(h);
         var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .spare = undefined, .host = undefined, .layout = l };
-        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
-        errdefer d.kc.free();
-        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
-        errdefer d.vc.free();
-        d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
-        errdefer d.ikc.free();
-        d.pooled = try cuda.DeviceBuffer.alloc(driver, sizes.pooledBytes(cap));
+        try d.headCache(driver, cap, head);
         errdefer d.pooled.free();
+        errdefer d.ikc.free();
+        errdefer d.vc.free();
+        errdefer d.kc.free();
         const Carve = struct {
             fn take(dr: *const cuda.Driver, p: *u64, n: usize) cuda.DeviceBuffer {
                 const b: cuda.DeviceBuffer = .{ .d = dr, .ptr = p.*, .len = n, .borrowed = true };
@@ -252,12 +289,12 @@ pub const Draft = struct {
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, d.layout.state);
+        for (&d.spare) |*b| b.* = Carve.take(driver, &at, spareBytes(d.layout));
         std.debug.assert(at - block.ptr == bytes_in);
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         errdefer gpa.free(d.host);
         errdefer cuda.completion.drain(driver, stream, "Flash Next draft fills did not drain before rollback");
-        for ([_]cuda.DeviceBuffer{ d.kc, d.vc, d.ikc, d.pooled }) |b| try b.fill8(0, stream.handle);
+        try d.zeroHead(stream);
         try stream.d.check(stream.d.api.cuMemsetD8Async(block.ptr, 0, bytes_in, stream.handle), "cuMemsetD8Async");
         d.point();
         return d;
@@ -276,6 +313,8 @@ pub const Draft = struct {
             }
             li += 1;
         }
+        d.keep.ple_tail = d.saved.ptr + d.layout.tail_at;
+        d.keep.ple_nrow = d.saved.ptr + d.layout.nrow_at;
         d.aim();
     }
 
@@ -311,31 +350,30 @@ pub const Draft = struct {
         d.best = Carve.take(driver, &at, bestBytes(l.rows));
         d.saved = Carve.take(driver, &at, d.layout.saved);
         if (late()) d.log = Carve.take(driver, &at, logBytes());
-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, d.layout.state);
+        for (&d.spare) |*b| b.* = Carve.take(driver, &at, spareBytes(d.layout));
         std.debug.assert(at - base <= len);
         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
         d.point();
         return d;
     }
 
-    /// Each DeltaNet layer's window end state into its spare buffer.
+    /// Each DeltaNet layer's window end state into its spare buffer; with a log nowhere (fn_gdn_rows_late stores none).
     fn aim(d: *Draft) void {
         var li: usize = 0;
         for (&d.keep.layers, 0..) |*lk, layer| {
             if (!wt.linearLayer(layer)) continue;
-            lk.state_out = d.spare[li].ptr;
+            lk.state_out = if (d.log != null) 0 else d.spare[li].ptr;
             li += 1;
         }
     }
 
-    /// An open window kept whole: its end states become the sequence's (buffers swapped), no rows left pending.
+    /// An open window kept whole: with a log its rows join the pending ones (the pass moved the conv windows and the
     pub fn settle(d: *Draft, seq: *prompt.Seq) void {
         if (!d.open) return;
+        d.open = false;
+        if (d.log != null) return d.keptLate(d.rows);
         for (seq.state, &d.spare) |*a, *b| std.mem.swap(cuda.DeviceBuffer, a, b);
         d.aim();
-        d.open = false;
-        d.log_first = 0;
-        d.pending = 0;
     }
 
     pub fn deinit(d: *Draft) void {
@@ -393,6 +431,14 @@ test "a draft at 65,536 tokens and 1,536-row chunks: the head's cache whole, sav
         // with the stream's own caches at half the heads
         try std.testing.expectEqual(s.stream, sizes.seqBytes(cap, .half) + Draft.bytes(cap, draft_n, rows, .half));
     }
+}
+
+test "another drafter's window buffers: init's without the head's cache, streams for one window" {
+    const draft_n = 32768;
+    const head: usize = 65536 * (2 * 2 * 256 * 2 + 128 * 2) + 65536 / 4 * 128 * 2;
+    const chunk_streams: usize = (1536 - mtp.bufferRows()) * 4 * 2560 * 2;
+    try std.testing.expectEqual(Draft.bytes(65536, draft_n, 1536, .full) - head - chunk_streams, Draft.windowBytes(draft_n, .full));
+    try std.testing.expectEqual(Draft.bytes(0, draft_n, mtp.bufferRows(), .full), Draft.windowBytes(draft_n, .full));
 }
 
 test "blank TF_FLASHNEXT_KEEP_LATE: unset, empty or whitespace-only text asks for nothing, 1 and 0 keep their meaning" {

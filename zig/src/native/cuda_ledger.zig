@@ -38,10 +38,10 @@ pub fn declared(loaded: anytype) ?PerRequest {
 }
 
 /// Whether this load serves from the ledger: the family allocates per request and nothing it loaded escapes the cost.
-pub fn wanted(comptime F: type, loaded: anytype, served_stream_bytes: u64) bool {
+pub fn wanted(comptime F: type, loaded: anytype, served_stream_bytes: u64, tp: u32) bool {
     if (declared(loaded) == null) return false;
-    // a family that declares warm turns serves off the ledger: its warm pass's LaneMemory ends the job, no requeue
-    if (comptime @hasDecl(F, "warm_quiet")) return false;
+    // a family that declares warm turns serves off the ledger on one rank (cuda.zig turns warm turns off for tp != 1)
+    if (tp == 1 and comptime @hasDecl(F, "warm_quiet")) return false;
     const L = @TypeOf(loaded);
     if (comptime @hasField(L, "lone")) if (loaded.lone != null) return false;
     if (comptime @hasField(L, "reserve")) return false; // streams made at load are whole windows already
@@ -139,15 +139,17 @@ test "kv ledger plan: a room that holds no full-window request beside the scratc
 
 test "kv ledger: only a per-request family whose load nothing escapes serves from the ledger" {
     const None = struct {};
-    try std.testing.expect(wanted(None, fixture(sample), 7));
-    try std.testing.expect(!wanted(None, fixture(sample), 8)); // a drafter wrap's extra bytes
-    try std.testing.expect(!wanted(None, fixture(null), 7)); // undeclared: whole windows
-    try std.testing.expect(!wanted(None, .{ .ctx = @as(*anyopaque, &unused), .stream_bytes = @as(u64, 7) }, 7));
+    try std.testing.expect(wanted(None, fixture(sample), 7, 1));
+    try std.testing.expect(!wanted(None, fixture(sample), 8, 1)); // a drafter wrap's extra bytes
+    try std.testing.expect(!wanted(None, fixture(null), 7, 1)); // undeclared: whole windows
+    try std.testing.expect(!wanted(None, .{ .ctx = @as(*anyopaque, &unused), .stream_bytes = @as(u64, 7) }, 7, 1));
     const lone = .{ .ctx = @as(*anyopaque, &unused), .stream_bytes = @as(u64, 7), .per_request = @as(?PerRequest, sample), .lone = @as(?*anyopaque, &unused) };
-    try std.testing.expect(!wanted(None, lone, 7));
-    try std.testing.expect(!wanted(struct {
+    try std.testing.expect(!wanted(None, lone, 7, 1));
+    const Warm = struct {
         pub const warm_quiet = 1;
-    }, fixture(sample), 7));
+    };
+    try std.testing.expect(!wanted(Warm, fixture(sample), 7, 1));
+    try std.testing.expect(wanted(Warm, fixture(sample), 7, 2)); // tp != 1 turns warm turns off
 }
 
 test "kv ledger plan: a cost past u64 saturates and is refused, not wrapped" {

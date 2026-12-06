@@ -14,11 +14,15 @@ pub fn chunkRows() !usize {
 
 /// A pass's rows on a server of one stream: no request waits on a pass there, and this takes most of 16,384's gain.
 pub const lone_rows: usize = 8192;
+/// A solo pass's rows on two cards (--tp 2, no stream decoding yet): 2,048 rows per F7 half lifts routed MoE into
+pub const tp2_solo_rows: usize = 4096;
+/// Minimum free device bytes on the tighter card to auto-enable `tp2_solo_rows` (explicit TF_FLASHNEXT_CHUNK_SOLO
+pub const tp2_solo_min_free_bytes: u64 = 8 << 30;
 
-/// TF_FLASHNEXT_CHUNK_SOLO's rows: unset or blank, `lone_rows` when `lone`, else `busy` (off); below `busy`, refused.
-pub fn parseSolo(v: ?[]const u8, busy: usize, lone: bool) !usize {
+/// TF_FLASHNEXT_CHUNK_SOLO's rows with a caller-supplied unset default `default_solo`; below `busy`, refused.
+pub fn parseSoloWith(v: ?[]const u8, busy: usize, default_solo: usize) !usize {
     const set = @import("sys").environment.parse("TF_FLASHNEXT_CHUNK_SOLO", v) catch return error.BadChunk;
-    if (set == null) return if (lone) @max(busy, lone_rows) else busy;
+    if (set == null) return @max(busy, default_solo);
     return solo_chunk.parse(v, .{ .busy = busy, .most = batch.max_chunk }) catch {
         // a value below the busy chunk is the usual mistake, so it is named before the plain refusal
         if (!@import("builtin").is_test and set.? < busy) std.log.err("TF_FLASHNEXT_CHUNK_SOLO=\"{s}\": expected at least TF_FLASHNEXT_CHUNK ({d})", .{ v.?, busy });
@@ -26,8 +30,30 @@ pub fn parseSolo(v: ?[]const u8, busy: usize, lone: bool) !usize {
     };
 }
 
+/// TF_FLASHNEXT_CHUNK_SOLO's rows: unset or blank, `lone_rows` when `lone`, else `busy` (off); below `busy`, refused.
+pub fn parseSolo(v: ?[]const u8, busy: usize, lone: bool) !usize {
+    return parseSoloWith(v, busy, if (lone) lone_rows else busy);
+}
+
 pub fn soloRows(busy: usize, lone: bool) !usize {
     return parseSolo(@import("sys").environment.rawText("TF_FLASHNEXT_CHUNK_SOLO"), busy, lone);
+}
+
+pub fn soloRowsFor(busy: usize, lone: bool, tp2: bool) !usize {
+    const def = if (lone) lone_rows else if (tp2) tp2_solo_rows else busy;
+    return parseSoloWith(@import("sys").environment.rawText("TF_FLASHNEXT_CHUNK_SOLO"), busy, def);
+}
+
+/// Keeps auto-selected TP2 solo rows only when the tighter card has at least `tp2_solo_min_free_bytes` left; an
+pub fn tp2SoloFits(left_bytes: u64, solo: usize, busy: usize, asked: bool) usize {
+    if (solo <= busy or asked) return solo;
+    return if (left_bytes >= tp2_solo_min_free_bytes) solo else busy;
+}
+
+/// Whether TF_FLASHNEXT_CHUNK_SOLO names the lone pass's rows (a load refuses it rather than narrowing it).
+pub fn soloAsked() bool {
+    const set = @import("sys").environment.parse("TF_FLASHNEXT_CHUNK_SOLO", @import("sys").environment.rawText("TF_FLASHNEXT_CHUNK_SOLO")) catch return true;
+    return set != null;
 }
 
 /// The rows the pass of stream `own` takes when it starts: lanes.solo_chunk's rule on the lanes' `filled`.
@@ -77,4 +103,16 @@ test "a pass takes the solo rows unless another lane decodes; prompts still fill
     m.getPtr(1).?.filled = null;
     try std.testing.expectEqual(@as(usize, 1536), passRows(&m, 0, 8192, 1536));
     try std.testing.expectEqual(@as(usize, 1536), passRows(&m, 0, 1536, 1536));
+}
+
+test "TP2 auto solo chunk defaults to 4096 when unset, respects explicit overrides and the 8 GiB free-room floor" {
+    try std.testing.expectEqual(@as(usize, 4096), try parseSoloWith(null, 1536, tp2_solo_rows));
+    try std.testing.expectEqual(@as(usize, 4096), try parseSoloWith("", 1536, tp2_solo_rows));
+    try std.testing.expectEqual(@as(usize, 1536), try parseSoloWith("1536", 1536, tp2_solo_rows));
+    try std.testing.expectEqual(@as(usize, 6144), try parseSoloWith("6144", 1536, tp2_solo_rows));
+    try std.testing.expectEqual(@as(usize, 6144), try parseSoloWith(null, 6144, tp2_solo_rows));
+    try std.testing.expectError(error.BadChunk, parseSoloWith("1024", 1536, tp2_solo_rows));
+    try std.testing.expectEqual(@as(usize, 4096), tp2SoloFits(8 << 30, 4096, 1536, false));
+    try std.testing.expectEqual(@as(usize, 1536), tp2SoloFits((8 << 30) - 1, 4096, 1536, false));
+    try std.testing.expectEqual(@as(usize, 4096), tp2SoloFits(1 << 30, 4096, 1536, true));
 }

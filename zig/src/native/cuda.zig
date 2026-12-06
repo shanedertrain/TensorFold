@@ -77,7 +77,8 @@ pub const Host = struct { // One loaded model behind the lane host: everything t
     startup_phase: @import("cuda_startup_phase.zig").Hook = null,
     recording: ?*record.Recording = null, // --record: the recorder in front of the family's backend
     witness: ?*cuda_witness.Witness = null, // --execution-witness on its first path, closed before the family
-    served: drafted.Served = .{ .backend = undefined, .facts = .{}, .stream_bytes = 0 }, // the family's backend, wrapped with --drafter's draft model when given
+    reply_ends: bool = false,
+    served: drafted.Served = .{ .backend = undefined, .facts = .{}, .stream_bytes = 0 }, // the family's backend, wrappe
     fn followFamily(p: *anyopaque) anyerror!void {
         const h: *Host = @ptrCast(@alignCast(p));
         if (h.gpu) |g| try g.ctx.makeCurrent();
@@ -182,8 +183,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     return null;
 }
 fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: api.Open, problem: *[]const u8) !?api.Opened {
-    const resolved = (try @import("cuda_launch.zig").resolve(F, a, asked, problem)) orelse return null; // resolved and placed, before admission
-    const o = family_memory.familyOpen(F, resolved);
+    const resolved = (try @import("cuda_launch.zig").resolve(F, a, asked, problem)) orelse return null; // resolved and
+    var o = family_memory.familyOpen(F, resolved);
     if (refusals.family(F, o)) |why| {
         problem.* = why;
         return null;
@@ -196,7 +197,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     // a family with no positions to stretch (GLM-5.3-Flash) raises it with a row of its own, read at its open
     const raised = windows.familyCeiling(F, problem) catch return null;
     const native: i64 = if (raised.window) |n| @intCast(n) else own;
-    const window = contextWindow(o.context, native, F.default_context) catch |e| {
+    var window = contextWindow(o.context, native, F.default_context) catch |e| {
         problem.* = switch (e) {
             error.Negative => try std.fmt.allocPrint(a, "--context {d}: a token count, or 0 for the model's window", .{o.context.?}),
             error.NoNative => "--context 0 asks for the model's window, and its config.json names none: give a token count",
@@ -268,6 +269,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     };
     const witness = if (cuda_witness.wanted(F, o)) try cuda_witness.openOrFailed(gpa, io, o.dir, kernels) else null; // before the load
     defer cuda_witness.release(witness);
+    if (comptime @hasDecl(F, "kv8Unasked")) {
+        if (!o.kv_asked) o.kv8 = F.kv8Unasked(o.tp, o.slide, kernels != null);
+    }
     const before = try pool(a, io, &g.ctx, problem) orelse return null;
     // a family split over hosts holds only its rank's share (GLM-5.3-Flash's TP)
     const weights = try family_memory.weights(F, a, io, o, problem) orelse return null;
@@ -289,6 +293,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     };
     var probe: Probe = .{ .a = a, .io = io, .ctx = &g.ctx, .held = held0, .weights = weights, .problem = problem };
     var opts: F.Options = .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments, .slide = o.slide };
+    // no --context: a family that sizes its window (Flash Next) fits --parallel N streams in the room it finds after lo
+    if (comptime @hasField(F.Options, "auto_streams")) opts.auto_streams = if (o.context == null) (if (o.lanes_fixed) o.lanes else 1) else 0;
     if (!family_options.set(F, o, &opts, problem)) return null;
     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
     if (weights > before.room(held0)) {
@@ -335,11 +341,14 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         }
     };
     defer if (!opened) loaded.deinit(loaded.ctx);
+    if (comptime @hasField(@TypeOf(loaded), "window")) if (loaded.window) |w| {
+        window = @intCast(w);
+    };
     if (o.learn_conversations and kv_pages.ownCache(loaded)) {
         problem.* = "--learn-conversations writes the host prompt cache's states, and TF_QWEN_KV_SHARE keeps prompts as pool pages instead: serve with one of the two";
         return null;
     }
-    const share = try prompt_pages.wanted(F, loaded); // TF_KV_SHARE: the cache is pool pages, kept by the family's store
+    const share = try prompt_pages.wanted(F, loaded); // TF_KV_SHARE: the cache is pool pages, kept by the family's stor
     if (o.learn_conversations and share) {
         problem.* = "--learn-conversations writes the host prompt cache's states, and TF_KV_SHARE keeps prompts as pool pages instead: serve with one of the two";
         return null;
@@ -383,7 +392,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     paged = counted.paged;
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
-    h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = served.backend, .served = served, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = if (@hasField(L, "lone")) loaded.lone else null };
+    h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = served.backend, .served = served, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = if (@hasField(L, "lone")) loaded.lone else null, .reply_ends = snaps.replyEnds(F) };
     h.readiness(F);
     h.kv_plan = counted.ledger; // a ledger's plan placed the cache already, beside --parallel full-window requests
     const kept = if (host_cache) kv_pages.kept(F, loaded, paged, o, room, held, final_host_budget, true) else if (counted.ledger) |lp| lp.kept else kv_pages.kept(F, loaded, paged, o, room, held, 0, false);
@@ -476,7 +485,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         .policy = if (@hasField(@TypeOf(loaded), "policy")) loaded.policy else "",
         .prompt_cache = h.store != null,
         .decode_share = o.decode_share,
-        .default_decode_share = 0.25, // #3397: shares long fills only (past Share.default_arm_rows); short prompts keep main's cells
+        .default_decode_share = 0.25, // #3397: shares long fills only (past Share.default_arm_rows); short prompts keep
         .prompt_cache_capacity = cache_capacity,
         .warm_turns = if (h.store) |s| s.rules.warm != .off else false, // a family's warm_quiet on one rank
         .logprobs = served.backend.vtable.first_row != null,
@@ -502,9 +511,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .halt = Host.halt };
 }
 const toGib = family_memory.toGib;
-
 const familyInfo = @import("cuda_family_info.zig").familyInfo;
-
 test {
     _ = @import("cuda_qwen_host_test.zig");
     _ = @import("cuda_family_info.zig");
@@ -522,7 +529,6 @@ test {
     _ = cuda_device; // the device and variable tests
     _ = windows;
 }
-
 test "CUDA host preserves prefill_step, first-before-draft and chunk-invariance capability" {
     var target: lanes.fake.Fake = .{ .gpa = std.testing.allocator, .prefill_chunks = 3 };
     defer target.deinit();
@@ -539,19 +545,15 @@ test "CUDA host preserves prefill_step, first-before-draft and chunk-invariance 
     h.inner.chunk_invariant = false;
     try std.testing.expect(!h.backend().chunk_invariant);
 }
-
 test "a cancel during a long prompt stops it, and the next request's reply is unchanged (#291)" {
     try @import("cuda_prompt_cancel_test.zig").check(Host, Host.serve);
 }
-
 test "family readiness reaches production lane admission without binding CUDA" {
     try @import("cuda_health_test.zig").check(Host, Host.readiness, Host.serve);
 }
-
 test "Flash Next takes kept prompt states and drafts together on any rank count" {
     try @import("cuda_flashnext_refusal_test.zig").cache();
 }
-
 test "Flash Next takes --vision at family admission" {
     try @import("cuda_flashnext_refusal_test.zig").vision();
 }
@@ -577,21 +579,17 @@ test "Learner ownership: direct Nemotron trainer destruction drains before its f
 test "Save recovery: real native close drains the accepted trainer before any child or parent is released" {
     try @import("trainer_close_test.zig").run(Host, Host.serve, Host.close);
 }
-
 test "Save recovery: real native close drains the dense trainer before any child or parent is released" {
     try @import("dense_trainer_close_test.zig").run(Host, Host.serve, Host.close);
 }
-
 test "slide admission: cuda refuses before checkpoint or device access" {
     try @import("slide_open_test.zig").omni(open);
     try @import("slide_open_test.zig").check(open, "CUDA", &.{ "qwen4", "qwen4_text", "lfm2_vl", "glm5_next", "gemma4", "fish_omni", "qwen3" });
 }
-
 test "qwen3 on CUDA refuses the flags it does not serve by name, before any checkpoint or device access" {
     try @import("cuda_qwen3_test.zig").flags(open);
     try @import("cuda_qwen3_test.zig").kernels(open);
 }
-
 test {
     _ = @import("copy_drafts_cuda_test.zig");
     _ = cuda_families;

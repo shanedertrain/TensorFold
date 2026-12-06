@@ -181,7 +181,7 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
     r.enc.dispatchThreads(mtl.Size.of(n * WIDE, 1, 1), mtl.Size.of(256, 1, 1));
     if (!r.serial) r.enc.barrier();
     try r.call("mtp:q4_hc_norm_none#[10240]", &.{h.h[0]}, &.{ h.h[1], t.ssp });
-    try m.mtpProject(h.h[1], h.ahc, "mtp:qa_hc_down@mtp.ahc", "mtp:qa_hc_up@mtp.ahc", t.inj_a, .{ .b = x.one, .off = c * 16 });
+    try m.mtpProject(h.h[1], h.ahc, "mtp:qa_hc_down@mtp.ahc", "mtp:qa_hc_up@mtp.ahc", t.inj_a, .{ .b = x.one, .off = c * 16 }, 1);
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, md }, &.{t.xs});
     try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, md, n, D, t.p);
     try r.call("mtp:q4_attn_prep@mtp.att", &.{ t.p, pos, h.qn, h.kn, h.iqn, t.eps, t.log2base }, &.{ t.q, t.kout, t.iq });
@@ -242,11 +242,11 @@ fn tail(m: *fz.Model, x: *Scratch, g: []const Row, md1: Buf, p0: usize, j: usize
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[6144]", &.{ t.aout, md1 }, &.{t.xs});
     try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, n, 6144, t.branch);
     try r.call("mtp:q4_hc_norm_plain#[10240]", &.{ h.h[1], t.inj_a, t.branch }, &.{ h.h[0], t.ssp });
-    try m.mtpProject(h.h[0], h.mhc, "mtp:qa_hc_down@mtp.mhc", "mtp:qa_hc_up@mtp.mhc", t.inj_m, md1);
+    try m.mtpProject(h.h[0], h.mhc, "mtp:qa_hc_down@mtp.mhc", "mtp:qa_hc_up@mtp.mhc", t.inj_m, md1, n);
     try experts(m, md1, n);
     const out = x.chain.at(p0 * WIDE * 2);
     try r.call("mtp:q4_hc_norm_grouped#[10240]", &.{ h.h[0], t.inj_m, t.ydown, t.wts, t.lg }, &.{ out, t.ssp });
-    try m.mtpProject(out, h.mix, "mtp:qa_hc_down@mtp.mix", "mtp:qa_hc_up@mtp.mix", t.inj_a, md1);
+    try m.mtpProject(out, h.mix, "mtp:qa_hc_down@mtp.mix", "mtp:qa_hc_up@mtp.mix", t.inj_a, md1, n);
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, md1 }, &.{t.xs});
     try m.mtpLane(h.draft, "mtp:lane_qmm_bytes_grouped@mtp.draft", t.mixed, md1, n, D, x.logits);
     var draws: [MAXR]?lanes.Sampling = @splat(null);
@@ -280,5 +280,5 @@ pub fn experts(m: *fz.Model, md1: Buf, n: usize) !void {
     const h = &m.mtp;
     try r.router("mtp:q4_router_float@mtp.moe", t.mixed, h.router, md1, t.lg, n);
     if (r.fsr) |stream| try stream.prepare(r, fz.LAYERS, t.lg, md1, t.pick, t.wts, n, t.mixed, null, @import("fsr_runtime.zig").guarded(h.xw));
-    if (h.xw) |w| try variants.experts(r, "mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, w) else try r.experts("mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown);
+    if (h.fitq_ex) |fx| try r.fitq.?.experts(r, fx, r.fitq_work.?, t.mixed, t.lg, md1, t.pick, t.wts, n, t.ydown) else if (h.xw) |w| try variants.experts(r, "mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, w) else try r.experts("mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown);
 }

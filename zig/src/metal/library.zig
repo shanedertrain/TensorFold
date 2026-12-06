@@ -68,6 +68,10 @@ pub const Library = struct {
     /// A metallib held in memory (for example embedded in the executable); Metal copies the bytes.
     pub fn fromBytes(device: Device, bytes: []const u8) Error!Library {
         built.report(bytes, null);
+        if (bytes.len == 0) {
+            std.log.err("library: this binary embeds no offline-compiled metallib (built with -Doffline-metal=false); this family needs a build with Xcode's Metal compiler", .{});
+            return error.LibraryLoad;
+        }
         const data = dispatch_data_create(bytes.ptr, bytes.len, null, null) orelse return error.LibraryLoad;
         defer dispatch_release(data);
         var err: ?Id = null;

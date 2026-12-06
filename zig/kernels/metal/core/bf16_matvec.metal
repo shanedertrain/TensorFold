@@ -28,20 +28,27 @@ inline void tf_bf16_matvec_chunk(const device bfloat* X, const device bfloat* w,
 }
 
 // Y[r, j] = bf16(sum_i X[r, i] * W[j, i]) over bf16 W [n, k] in fp32 (torch's bf16 linear): a simdgroup a row j.
-template <uint ROWS>
+template <uint ROWS, bool MANY = false>
 inline void tf_bf16_matvec_t(const device bfloat* X, const device bfloat* W, constant tf_bf16_mv_args& a,
     device bfloat* Y, uint3 tg, uint sg, uint lane) {
   constexpr uint SG = 8;
   const uint j = tg.x * SG + sg;
   if (a.rows == 0 || j >= a.n) return;
+  if (MANY) {
+    const uint off = tg.y * ROWS;
+    if (off >= a.rows) return;
+    X += (size_t)off * a.k;
+    Y += (size_t)off * a.ldy;
+  }
+  const uint rem = MANY ? a.rows - tg.y * ROWS : a.rows;
   const device bfloat* w = W + (size_t)j * a.k;
   if (ROWS <= 16) {
-    if (a.rows >= ROWS) tf_bf16_matvec_chunk<ROWS, true>(X, w, a, Y, j, lane, 0, ROWS);
-    else tf_bf16_matvec_chunk<ROWS, false>(X, w, a, Y, j, lane, 0, a.rows);
+    if (rem >= ROWS) tf_bf16_matvec_chunk<ROWS, true>(X, w, a, Y, j, lane, 0, ROWS);
+    else tf_bf16_matvec_chunk<ROWS, false>(X, w, a, Y, j, lane, 0, rem);
     return;
   }
   // Beyond 16 rows, acc[32] spills on Apple GPUs; tile in <=16-row chunks with W kept hot.
-  const uint rows = min(a.rows, ROWS);
+  const uint rows = min(rem, ROWS);
   for (uint base = 0; base < rows; base += 16) {
     const uint left = rows - base;
     if (left >= 16) tf_bf16_matvec_chunk<16, true>(X, w, a, Y, j, lane, base, 16);
@@ -59,6 +66,14 @@ inline void tf_bf16_matvec_t(const device bfloat* X, const device bfloat* W, con
       uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                      \
       uint lane [[thread_index_in_simdgroup]]) {                                                                   \
     tf_bf16_matvec_t<ROWS>(X, W, a, Y, tg, sg, lane);                                                              \
+  }
+// TF_BF16_MATVECS' ROWS-row kernel over any number of rows: grid y = ceil(rows / ROWS) threadgroup rows
+#define TF_BF16_MATVEC_MANY(NAME, ROWS)                                                                            \
+  [[kernel]] void NAME(const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],                 \
+      constant tf_bf16_mv_args& a [[buffer(2)]], device bfloat* Y [[buffer(3)]],                                   \
+      uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                      \
+      uint lane [[thread_index_in_simdgroup]]) {                                                                   \
+    tf_bf16_matvec_t<ROWS, true>(X, W, a, Y, tg, sg, lane);                                                        \
   }
 #define TF_BF16_MATVECS(P)                                                                                         \
   TF_BF16_MATVEC(P##_matvec_1, 1)                                                                                  \

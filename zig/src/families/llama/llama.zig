@@ -11,6 +11,8 @@ pub const residency = @import("residency.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const exact = @import("exact.zig");
 pub const drafter = @import("drafter.zig");
+pub const dflash2_config = @import("dflash2_config.zig");
+pub const metal_dflash2 = @import("metal_dflash2.zig");
 pub const pricing = @import("pricing.zig");
 pub const memory_adapter = @import("memory_adapter.zig");
 
@@ -22,6 +24,7 @@ test {
     _ = budget;
     _ = snapshot;
     _ = drafter;
+    _ = dflash2_config;
     _ = @import("drafter_test.zig");
     _ = pricing;
 }

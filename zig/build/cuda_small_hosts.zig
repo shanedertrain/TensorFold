@@ -9,4 +9,5 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     const dense = @import("cuda_dense.zig").module(b, host, .debug, cuda, core, lanes);
     @import("cuda_dense.zig").host(b, dense, all);
     @import("dots_mocr_cuda.zig").host(b, @import("dots_mocr_cuda.zig").module(b, host, .debug, cuda, core, lanes, dense), all);
+    @import("llama_cuda.zig").host(b, @import("llama_cuda.zig").module(b, host, .debug, cuda, core, lanes, dense), all);
 }

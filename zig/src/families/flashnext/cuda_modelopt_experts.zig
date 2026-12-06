@@ -43,8 +43,9 @@ pub const Owned = struct {
     width: usize,
     dims: usize,
     count: usize,
-    /// The global id of the rank's first expert (0 at world 1); `count` experts from it are this rank's.
+    /// The global id of the rank's first expert (0 at world 1); `count` experts from it, `stride` apart, are this
     first: usize = 0,
+    stride: usize = 1,
     /// .nvfp4 (global scales a projection) or .fp8g (f32 128x128 block scales, cuda_fp8_experts_load.zig).
     format: cuda.experts.Format = .nvfp4,
 

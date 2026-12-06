@@ -18,7 +18,7 @@ const Affine3Experts = @import("experts3.zig").Affine3Experts;
 pub const Bf16Experts = @import("experts_bf16.zig").Bf16Experts;
 pub const Mxfp4Experts = @import("experts_mxfp4.zig").Mxfp4Experts;
 
-pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp4 };
+pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp4, fitq };
 
 /// One layer's experts on the device as each format's make() lays them out; a family stacks its shared ones last.
 pub const Layer = struct {
@@ -86,6 +86,7 @@ pub const Grouped = struct {
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, false, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
             .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
+            .fitq => return error.FitqRunsWholeLayers,
         }
     }
 
@@ -115,6 +116,7 @@ pub const Grouped = struct {
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, true, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
             .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
+            .fitq => return error.FitqRunsWholeLayers,
         }
     }
 };
@@ -122,6 +124,7 @@ pub const Grouped = struct {
 /// Pairs a prompt item holds, per format (the Python engines' prompt tiles).
 pub fn promptTile(f: Format) usize {
     return switch (f) {
+        .fitq => 128,
         .affine4, .affine3, .fp8g, .nvfp4, .nvfp4_csf0, .exl3, .iq2xxs, .bf16, .mxfp4 => 64,
     };
 }

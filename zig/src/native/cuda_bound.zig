@@ -30,6 +30,12 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
                 return x.inner.vtable.prefill_step.?(x.inner.ptr, s, max_rows);
             }
         }.f else null,
+        .prefill_steps = if (v.prefill_steps != null) struct {
+            fn f(p: *anyopaque, ss: []const *lanes.Stream, max_rows: u32, rows: []u32, done: []bool, errs: []?anyerror) anyerror!void {
+                const x = H.bind(p);
+                return x.inner.vtable.prefill_steps.?(x.inner.ptr, ss, max_rows, rows, done, errs);
+            }
+        }.f else null,
         .cancel_prefill = if (v.cancel_prefill != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
                 const x = H.bind(p);

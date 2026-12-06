@@ -6,6 +6,7 @@ const mtp = @import("cuda_mtp.zig");
 const verify = @import("cuda_lanes_verify.zig");
 const be = lanes.backend;
 const t = std.testing;
+const env = @import("sys").env;
 
 /// Each call a pass made: 0 a lone verify, else a shared pass of that many windows (100 + n on the ranks).
 const Log = struct {
@@ -19,10 +20,10 @@ const Log = struct {
 };
 
 const Owner = struct {
-    const Lane = struct { seq: prompt.Seq = undefined, draft: ?mtp.Draft = @as(mtp.Draft, undefined) }; // a set optional: windows() unwraps it
+    const Lane = struct { seq: prompt.Seq = undefined, draft: ?mtp.Draft = @as(mtp.Draft, undefined) }; // a set optiona
     const Ranks = struct {
         log: *Log,
-        pub fn verifyMany(r: *Ranks, comptime Tri: type, _: Tri, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, idss: []const []const u32, _: u64) !void {
+        pub fn verifyMany(r: *Ranks, comptime Tri: type, _: Tri, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, idss: []const []const u32, _: u64, _: @import("cuda_rank_engine.zig").Session.Extra) !void {
             try t.expect(seqs.len == ds.len and seqs.len == idss.len);
             r.log.add(100 + seqs.len);
         }
@@ -84,7 +85,15 @@ test "shared verify dispatch: at TP=2 a group goes to the ranks, a lone window a
     try t.expectEqual(@as(usize, 1), log.n);
     try t.expectEqual(@as(usize, 103), log.calls[0]);
     try t.expectEqual(@as(usize, 0), o.log.n);
+    // TF_FLASHNEXT_WINDOW_FAST (default on): the group's draws are one grouped reduction at two ranks too; 0: lane by l
+    try t.expectEqual(@as(usize, 1), o.log.draw_groups);
+    _ = env.setenv("TF_FLASHNEXT_WINDOW_FAST", "0", 1);
+    defer _ = env.unsetenv("TF_FLASHNEXT_WINDOW_FAST");
+    log = .{};
+    try run(&o, &.{ 2, 3, 2 }, 64);
+    try t.expectEqual(@as(usize, 103), log.calls[0]);
     try t.expectEqual(@as(usize, 0), o.log.draw_groups);
+    _ = env.unsetenv("TF_FLASHNEXT_WINDOW_FAST");
     log = .{};
     try run(&o, &.{4}, 64);
     try t.expectEqual(@as(usize, 0), log.n);

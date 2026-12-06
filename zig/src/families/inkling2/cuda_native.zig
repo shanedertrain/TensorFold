@@ -10,9 +10,11 @@ const engine = @import("loop_engine.zig");
 const backend = @import("loop_backend.zig");
 const dspark = @import("dspark.zig");
 const cuda_dspark = @import("cuda_dspark.zig");
+const dflash2_ops = @import("dflash2_ops.zig");
+const cuda_dflash2 = @import("cuda_dflash2.zig");
 
 pub const model_type = "inkling2_loop";
-pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3" };
+pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3", "fitq" };
 pub const default_context: i64 = 1_048_576;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = engine.prompt_rows;
@@ -31,15 +33,18 @@ pub const Options = struct {
     precision: ?enum { full } = null,
     room: ?Room = null,
     drafter: ?[]const u8 = null,
+    requested_lanes: u32 = 1,
     tp: usize = 1,
     rank: usize = 0,
     master: ?[]const u8 = null,
     master_port: u16 = 29551,
+    kv_int8: bool = false,
 };
 
 pub const Owned = struct {
     gpa: std.mem.Allocator,
     dir: []u8,
+    fitq_target: ?core.fitq.Target = null,
     admission: loop.Admission,
     kernels: engine.Kernels,
     stream: cuda.Stream,
@@ -52,6 +57,7 @@ pub const Loaded = struct {
     backend: lanes.backend.Backend,
     facts: lanes.Model,
     rows: u32,
+    prompt_rows: u32 = prompt_rows,
     stream_bytes: usize,
     free_streams: u32 = 1,
     ctx: *anyopaque,
@@ -105,34 +111,53 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var ck = try core.Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     try ck.skip("model.visual."); // The checkpoint carries Small's tower; text-only Mini never loads or executes it.
-    var precisions: [config.max_layers]plan_.Precision = undefined;
-    @memset(&precisions, .nvfp4);
-    var header_arena = std.heap.ArenaAllocator.init(gpa);
-    defer header_arena.deinit();
-    var merged: core.safetensors.Header = .empty;
-    for (ck.files.items) |file| try @import("names.zig").merge(header_arena.allocator(), &merged, file.names);
-    try @import("names.zig").precisionsWithDir(gpa, io, merged, c.text.layers, dir, &precisions);
+    var precisions: [config.max_layers]plan_.Precision = @splat(.nvfp4);
+    if (ck.records == null) {
+        var header_arena = std.heap.ArenaAllocator.init(gpa);
+        defer header_arena.deinit();
+        var merged: core.safetensors.Header = .empty;
+        for (ck.files.items) |file| try @import("names.zig").merge(header_arena.allocator(), &merged, file.names);
+        try @import("names.zig").precisionsWithDir(gpa, io, merged, c.text.layers, dir, &precisions);
+    }
     const p = try plan_.build(&c.text, precisions[0..c.text.layers]);
     var w = try @import("loop_weights.zig").loadWith(gpa, io, ctx.d, &ck, &c, p, dir);
     errdefer w.deinit();
-    if (ck.unused() != 0) return error.UnusedCheckpointTensor;
-    ck.release();
-    var k = try engine.Kernels.loadWith(ctx, w.hasTfq3(), c.text.hidden, c.text.topk, c.text.expert_inter);
+    var k = try engine.Kernels.loadWith(ctx, w.hasTfq3(), ck.records != null, c.text.hidden, c.text.topk, c.text.expert_inter);
     errdefer k.deinit();
     var stream = try cuda.Stream.init(ctx.d, true);
     errdefer stream.deinit();
-    var m = try engine.Model.init(gpa, ctx.d, stream, &w, o.context);
+    const kv_i8 = o.kv_int8;
+    if (ck.records != null) {
+        const kv_layout = try loop.CacheLayout.initWithOpts(&c.text, &p, @intCast(o.context), loop.max_prompt_rows, kv_i8);
+        const slot_alloc = engine.slotAllocs(&kv_layout, &w);
+        const lane_alloc = backend.laneAllocs(c.text.unpadded_vocab);
+        const per_stream = slot_alloc[0] + slot_alloc[1] + slot_alloc[2] + slot_alloc[3] + lane_alloc[0] + lane_alloc[1];
+        const streams_need = @as(usize, @max(o.requested_lanes, 1)) * per_stream;
+        const drafter_need: usize = if (o.drafter != null) 800 * 1024 * 1024 else 0;
+        const prefill_headroom = streams_need + drafter_need + (3500 * 1024 * 1024);
+        w.fitq = try @import("loop_fitq.zig").loadWithHeadroom(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c, prefill_headroom);
+    }
+    const fitq_target = ck.target;
+    if (ck.unused() != 0) return error.UnusedCheckpointTensor;
+    ck.release();
+    const mem_info = ctx.memInfo() catch null;
+    const total_vram: usize = if (mem_info) |mi| mi.total else 0;
+    const free_budget: ?u64 = if (o.room) |r| r.read(r.ctx) else if (mem_info) |mi| (mi.free -| (1024 * 1024 * 1024)) else null;
+    const env_rows = @import("sys").environment.read(u32, "TF_INKLING2_PROMPT_ROWS", 0) catch 0;
+    const chosen_rows = loop.selectPromptRowsForBudgetOpts(&c.text, &p, @intCast(o.context), o.requested_lanes, o.drafter != null, total_vram, free_budget, if (env_rows > 0) env_rows else null, kv_i8);
+    var m = try engine.Model.initWithOpts(gpa, ctx.d, stream, &w, &k, o.context, chosen_rows, kv_i8);
     errdefer m.deinit();
+    if (kv_i8) std.log.info("inkling2: global KV INT8 enabled (context={d}, stream={d} MiB)", .{ o.context, backend.streamBytes(&m) / (1024 * 1024) });
     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
     errdefer be.deinit();
     const out = try gpa.create(Owned);
     errdefer gpa.destroy(out);
-    out.* = .{ .gpa = gpa, .dir = try gpa.dupe(u8, dir), .admission = .{ .context = @intCast(o.context) }, .kernels = k, .stream = stream, .weights = w, .model = m, .backend = be };
+    out.* = .{ .gpa = gpa, .dir = try gpa.dupe(u8, dir), .fitq_target = fitq_target, .admission = .{ .context = @intCast(o.context) }, .kernels = k, .stream = stream, .weights = w, .model = m, .backend = be };
     // The value copies above own pointers to their old stack homes; retarget the live model/backend now.
     out.model.w = &out.weights;
     out.backend.m = &out.model;
     out.backend.k = &out.kernels;
-    return .{ .backend = out.backend.backend(), .facts = out.backend.facts(), .rows = window_rows, .stream_bytes = backend.streamBytes(&out.model), .ctx = out, .deinit = release, .target = out };
+    return .{ .backend = out.backend.backend(), .facts = out.backend.facts(), .rows = window_rows, .prompt_rows = chosen_rows, .stream_bytes = backend.streamBytes(&out.model), .ctx = out, .deinit = release, .target = out };
 }
 
 pub const OpenedDrafter = struct {
@@ -157,9 +182,33 @@ fn reserveDrafter(ptr: *anyopaque, streams: u32) anyerror!void {
     return d.reserve(streams);
 }
 
+fn closeDFlash2(ptr: *anyopaque) void {
+    const d: *cuda_dflash2.Drafter = @ptrCast(@alignCast(ptr));
+    const target = d.target;
+    const kernels = d.kernels;
+    d.deinit();
+    target.clearTaps();
+    kernels.dflash2.?.unload();
+    kernels.dflash2 = null;
+}
+
+fn reserveDFlash2(ptr: *anyopaque, streams: u32) anyerror!void {
+    const d: *cuda_dflash2.Drafter = @ptrCast(@alignCast(ptr));
+    return d.reserve(streams);
+}
+
 pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, ptr: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
     const o = own(ptr);
-    if (o.kernels.draft != null) return error.DSparkAlreadyAttached;
+    if (o.kernels.hasDraftKernels()) return error.DSparkAlreadyAttached;
+    if (cuda_dflash2.isDFlash2Dir(gpa, io, dir)) {
+        o.kernels.dflash2 = try dflash2_ops.Kernels.load(o.model.d);
+        errdefer {
+            o.kernels.dflash2.?.unload();
+            o.kernels.dflash2 = null;
+        }
+        const d = try cuda_dflash2.Drafter.init(gpa, io, &o.model, &o.kernels, o.stream, o.dir, o.fitq_target, dir);
+        return .{ .drafter = d.drafter(), .ctx = d, .close = closeDFlash2, .reserve = reserveDFlash2 };
+    }
     o.kernels.draft = try dspark.Kernels.load(o.model.d);
     errdefer {
         o.kernels.draft.?.unload();
@@ -198,8 +247,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 }
 
 test "Mini native registration and refusal wording are explicit" {
+    _ = @import("loop_fitq.zig");
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
-    try std.testing.expect(max_segments == 1 and prompt_rows == 2048 and window_rows == 16);
+    try std.testing.expect(max_segments == 1 and prompt_rows == engine.prompt_rows and window_rows == 16);
     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
         try std.testing.expect(explain(null, err) != null);
@@ -284,6 +334,7 @@ test "Mini DSpark serving: native target and drafter entrypoints compile togethe
 test {
     _ = dspark;
     _ = @import("dspark_head.zig");
+    _ = cuda_dflash2;
 }
 
 test "clearing target taps frees the tap buffer and restores plain state" {

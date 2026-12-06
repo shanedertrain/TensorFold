@@ -24,12 +24,14 @@ const shared_widths = [_]usize{ 24, 32, 48, 64 };
 /// The prompt cache gets the bytes left by live streams and never evicts the state being restored.
 pub const Room = struct { ctx: *anyopaque, fit: *const fn (ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void };
 
-/// Mini's DSpark ABI is fixed: four visit taps in checkpoint order.
+/// Mini's drafter tap ABI is fixed: four visit taps [5, 23, 41, 48] (when mtp_config is present, it must match).
 pub fn validateTaps(c: *const cfg.Config, taps: []const u32) !void {
-    const mtp = c.mtp orelse return error.UnsupportedInkling2Taps;
     const expected = [_]u32{ 5, 23, 41, 48 };
-    if (mtp.taps_n != expected.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &expected) or !std.mem.eql(u32, taps, &expected))
-        return error.UnsupportedInkling2Taps;
+    if (!std.mem.eql(u32, taps, &expected)) return error.UnsupportedInkling2Taps;
+    if (c.mtp) |mtp| {
+        if (mtp.taps_n != expected.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &expected))
+            return error.UnsupportedInkling2Taps;
+    }
 }
 
 pub const Metal = struct {

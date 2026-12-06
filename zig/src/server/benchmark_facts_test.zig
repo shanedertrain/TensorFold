@@ -148,6 +148,8 @@ test "a known drafter is named only for a target of its family and shape" {
     const cases = [_]struct { config: []const u8, drafter: ?[]const u8 }{
         .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}", .drafter = "z-lab/Qwen3.8-27B-DFlash2" },
         .{ .config = "{\"text_config\": {\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}}", .drafter = "z-lab/Qwen3.8-27B-DFlash2" },
+        .{ .config = "{\"text_config\": {\"model_type\": \"qwen4_exp\", \"hidden_size\": 2560, \"num_hidden_layers\": 48}}", .drafter = "incoai/Qwen3.8-Flash-Next-DFlash2" },
+        .{ .config = "{\"model_type\": \"qwen4_exp\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}", .drafter = null },
         .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 2048, \"num_hidden_layers\": 40}", .drafter = null },
         .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120}", .drafter = null },
         .{ .config = "{\"model_type\": \"nemotron_h\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}", .drafter = null },

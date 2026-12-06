@@ -34,7 +34,7 @@ test "environment: every strict reader refuses bad text before opening a model, 
     }
 }
 
-const valid = @import("environment_valid_cases.zig").valid;
+const valid = @import("environment_valid_cases.zig").valid ++ @import("environment_fitq.zig").valid;
 
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
     for (valid) |c| {

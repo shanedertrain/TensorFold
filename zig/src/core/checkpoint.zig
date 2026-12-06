@@ -5,6 +5,7 @@ const Io = std.Io;
 const st = @import("safetensors.zig");
 const index_format = @import("checkpoint_index.zig");
 const prefetching = @import("checkpoint_prefetch.zig");
+const fitq = @import("fitq.zig");
 
 pub const cache = @import("checkpoint_cache.zig");
 pub const coded = @import("checkpoint_coded.zig");
@@ -68,6 +69,14 @@ pub const Checkpoint = struct {
     io: Io,
     files: std.ArrayList(st.File) = .empty,
     used: std.StringHashMapUnmanaged(void) = .empty,
+    /// A FITQ folder's records (its one file is `files.items[0]`); null for safetensors.
+    records: ?fitq.Index = null,
+    /// Where a FITQ refusal (on open, or a non-exact record through `get`) is written instead of the log.
+    why: ?*fitq.Why = null,
+    /// A FITQ layer-set file's `meta.partial`, opened through openLayerCheck alone; null for every model.
+    partial: ?fitq.Partial = null,
+    /// A FITQ folder's identity for drafters written against it (fitq.pairDrafter); null for safetensors.
+    target: ?fitq.Target = null,
 
     /// Prepended to the names get, has and skip take ("language_model." for Bolt's LM beside its vision tower).
     scope: []const u8 = "",
@@ -88,9 +97,17 @@ pub const Checkpoint = struct {
     pub fn openModelPrefix(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefix: ?[]const u8) !Checkpoint {
         return openModelPrefixes(gpa, io, dir, if (prefix) |p| &.{p} else &.{});
     }
-    /// Every shard of `dir`, mapped, with only names under `prefixes` indexed (an empty list: every name).
+    /// Every shard of `dir` (only names under `prefixes`, empty: all) mapped; a FITQ folder opens `model.fitq`.
     pub fn openModelPrefixes(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8) !Checkpoint {
+        return openModelWhy(gpa, io, dir, prefixes, null);
+    }
+    /// `openModelPrefixes` with a FITQ refusal's field and reason written to `why` instead of the log.
+    pub fn openModelWhy(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8, why: ?*fitq.Why) !Checkpoint {
         try @import("save_guard").check(io, dir);
+        if (try fitq.resolveInDir(gpa, io, dir, why)) |p| {
+            gpa.free(p);
+            return openFitq(gpa, io, dir, prefixes, why, .model);
+        }
         const paths = try shardFiles(gpa, io, dir);
         defer freeShardFiles(gpa, paths);
         var ck: Checkpoint = .{ .gpa = gpa, .io = io };
@@ -98,6 +115,44 @@ pub const Checkpoint = struct {
         try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
         for (paths) |p| ck.files.appendAssumeCapacity(try st.File.openPrefixes(gpa, io, p, prefixes));
         try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, prefixes);
+        return ck;
+    }
+
+    const Admit = enum { model, layer_check };
+
+    /// `dir` for a layer check: as openModelWhy, except that a FITQ layer-set file opens with its `partial` kept.
+    pub fn openLayerCheck(gpa: std.mem.Allocator, io: Io, dir: []const u8, why: ?*fitq.Why) !Checkpoint {
+        try @import("save_guard").check(io, dir);
+        if (try fitq.resolveInDir(gpa, io, dir, why)) |p| {
+            gpa.free(p);
+            return openFitq(gpa, io, dir, &.{}, why, .layer_check);
+        }
+        return openModelWhy(gpa, io, dir, &.{}, why);
+    }
+
+    /// A FITQ folder: unique `*.fitq` with its source files; safetensors beside it make the folder ambiguous.
+    fn openFitq(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8, why: ?*fitq.Why, admit: Admit) !Checkpoint {
+        if (shardFiles(gpa, io, dir)) |paths| {
+            freeShardFiles(gpa, paths);
+            if (why) |w| {
+                w.len = if (std.fmt.bufPrint(&w.buf, "folder: .fitq file beside safetensors files in {s}", .{dir})) |t| t.len else |_| 0;
+            } else std.log.err("{s}: .fitq file beside safetensors files", .{dir});
+            return error.FitqBesideSafetensors;
+        } else |err| if (err != error.NoSafetensors) return err;
+        var f = try fitq.File.open(gpa, io, dir, .{ .why = why, .prefixes = prefixes, .records = .home });
+        if (f.partial) |p| if (admit == .model) {
+            f.close(io);
+            const fmt = "meta.partial: a layer-set file ({d} decoder layers) is not a model";
+            if (why) |w| {
+                w.len = if (std.fmt.bufPrint(&w.buf, fmt, .{p.layers.len})) |t| t.len else |_| 0;
+            } else std.log.err("{s}: " ++ fmt, .{ dir, p.layers.len });
+            return error.PartialFitqFile;
+        };
+        var ck: Checkpoint = .{ .gpa = gpa, .io = io, .records = f.index, .why = why, .partial = f.partial, .target = f.target };
+        ck.files.append(gpa, f.base) catch |err| {
+            f.close(io);
+            return err;
+        };
         return ck;
     }
 
@@ -138,12 +193,38 @@ pub const Checkpoint = struct {
         return null;
     }
 
-    /// A header's tensor, else a coded one in `shape` (its loader's shape for the name without one).
+    /// A header's tensor, else a coded one in `shape`; refuses non-exact or skipped FITQ records.
     fn find(self: *Checkpoint, name: []const u8, shape: ?[]const usize) !Tensor {
+        if (self.records) |x| if (try x.lookup(name, self.why)) |r| if (r.kind != .exact) {
+            for (self.files.items) |*f| if (f.get(name) != null) {
+                const fmt = "checkpoint tensor {s} is a FITQ {t} record, not a tensor";
+                if (self.why) |w| {
+                    w.len = if (std.fmt.bufPrint(&w.buf, fmt, .{ name, r.kind })) |t| t.len else |_| 0;
+                } else std.log.err(fmt, .{ name, r.kind });
+                return error.NotATensor;
+            };
+        };
         if (try self.stored(name)) |t| return t;
         if (self.coded) |c| if (try c.get(self, name, shape)) |t| return t;
         std.log.err("checkpoint has no tensor {s}", .{name});
         return error.MissingTensor;
+    }
+
+    /// The FITQ record named `short` (any kind), marked as used; refuses missing, skipped or non-FITQ checkpoints.
+    pub fn record(self: *Checkpoint, short: []const u8) !fitq.Record {
+        var buf: [320]u8 = undefined;
+        const name = try self.scoped(&buf, short);
+        const x = self.records orelse {
+            std.log.err("checkpoint is not FITQ: no record {s}", .{name});
+            return error.NotFitq;
+        };
+        _ = try x.lookup(name, self.why);
+        const key = self.files.items[0].names.getKey(name) orelse {
+            std.log.err("checkpoint has no tensor {s}", .{name});
+            return error.MissingTensor;
+        };
+        try self.used.put(self.gpa, key, {});
+        return x.find(name).?.*;
     }
 
     /// `get` with the dtype and shape checked.
@@ -184,7 +265,12 @@ pub const Checkpoint = struct {
 
     /// `release`, leaving `keep`'s bytes (parts of these files read later) in the pages they live in.
     pub fn releaseExcept(self: *const Checkpoint, keep: []const []const u8) void {
-        for (self.files.items) |*f| f.releaseExcept(keep, self.gpa);
+        self.releaseExceptCache(keep, true);
+    }
+
+    /// `releaseExcept`; `page_cache` false leaves the files in the page cache (safetensors.File.releaseExceptCache).
+    pub fn releaseExceptCache(self: *const Checkpoint, keep: []const []const u8, page_cache: bool) void {
+        for (self.files.items) |*f| f.releaseExceptCache(keep, self.gpa, page_cache);
         @import("sys").working_set.release();
     }
 

@@ -91,10 +91,10 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     var scratch: u64 = fl.state.scratchBytes(&model.config, fl.state.batch_rows) + fl.state.scratchBytes(&model.config, fl.state.prompt_rows);
     var most: usize = @min(model.config.context, fl.state.max_capacity);
     if (drafter_model) |dm| {
-        scratch += dm.checkpoint.residentBytes() + fl.drafter.Drafter.fixedBytes(&dm.config);
+        scratch += dm.residentBytes() + fl.drafter.Drafter.fixedBytes(&dm.config);
         most = @min(most, dm.config.context); // the drafter drafts within its own trained window
     }
-    const budget = fl.budget.caches(ram, model.device.maxWorkingSet(), text, model.checkpoint.residentBytes() + scratch) catch {
+    const budget = fl.budget.caches(ram, model.device.maxWorkingSet(), text, model.residentBytes() + scratch) catch {
         if (drafter_model) |dm| dm.deinit();
         model.deinit();
         problem.* = "LLAMA_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0, or unset it for 75% of RAM";

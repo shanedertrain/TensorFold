@@ -9,11 +9,20 @@ pub fn hold(h: anytype) !void {
     defer list.deinit(h.gpa);
     const m = h.model;
     for (m.checkpoint.shards.items) |sh| try list.append(h.gpa, sh.buffer);
+    if (m.fitq) |f| {
+        for (f.buffers.items) |buf| try list.append(h.gpa, buf);
+        try list.append(h.gpa, f.scratch);
+        if (f.split) |sb| try list.append(h.gpa, sb);
+    }
     try list.append(h.gpa, m.inv);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.scratch);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.prompt);
     if (h.drafter) |d| {
         for (d.model.checkpoint.shards.items) |sh| try list.append(h.gpa, sh.buffer);
+        if (d.model.fitq) |f| {
+            for (f.buffers.items) |buf| try list.append(h.gpa, buf);
+            try list.append(h.gpa, f.scratch);
+        }
         try list.append(h.gpa, d.model.inv);
         try list.append(h.gpa, d.tokens);
         try mtl.resident.fields.append(h.gpa, &list, &d.scratch);

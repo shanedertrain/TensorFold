@@ -187,6 +187,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "inkling2_rows", .src = "inkling2/rows", .flags = glue }, // ours: Inkling 2's router row dots on prompt rows
     // ours: Inkling 2's DSpark drafter glue
     .{ .name = "inkling2_dspark", .src = "inkling2/dspark", .flags = glue },
+    .{ .name = "inkling2_dflash2", .src = "inkling2/dflash2", .flags = glue },
     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
     .{ .name = "ricursive_prep", .flags = glue }, // ours: Ripple's attention prep (q/k head norms, RoPE, K and V into rings or pages)
     // ours: Inkling 2's grouped experts, plus Mini's tensor-path epilogue and ascending combine
@@ -208,6 +209,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "glm_vision", .flags = &.{"-O3"} }, // ours: GLM's image tower steps around cuBLASLt (norms, rotary, softmax, merger)
     .{ .name = "glm_mm", .flags = &.{"-O3"} }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
+    .{ .name = "flashnext_dflash", .src = "glm_dflash", .flags = &.{ "-O3", "-DDF_D=2560" } }, // Flash-Next DFlash2 drafter
     .{ .name = "torch_argmax", .src = "torch_ops/argmax", .flags = torch_ops },
     .{ .name = "torch_topk", .src = "torch_ops/topk", .flags = torch_ops },
     .{ .name = "torch_pointwise", .src = "torch_ops/pointwise", .flags = torch_ops },
@@ -232,6 +234,15 @@ pub const kernels = [_]Kernel{
     .{ .name = "zonos3_encoder", .flags = glue }, // ours: ZONOS3's codec encoder front end in fp32
     .{ .name = "zonos3_teacher", .flags = glue }, // ours: ZONOS3's SSL teacher's attention and convolution in fp32
     .{ .name = "fn_int4", .flags = &.{"-O3"} }, // GPTQ int4 g128 routed experts and lm_head (fn_int4.cu)
+    .{ .name = "fitq_load", .flags = &.{"-O3"} }, // FITQ 1.0 load repack, int8row lookup, and q-plane decode checks
+    .{ .name = "fitq_rot", .flags = &.{"-O3"} }, // FITQ 1.0 Hadamard input rotation and int8 quantization producer
+    .{ .name = "fitq_dec", .flags = &.{"-O3"} }, // FITQ 1.0 decode GEMV/GEMM kernels (t2..t6, plain8)
+    .{ .name = "fitq_pre", .flags = &.{"-O3"} }, // FITQ 1.0 prompt-path GEMM kernels (pre, pre1, pre2, pre4)
+    .{ .name = "fitq_fuse", .flags = &.{"-O3"} }, // FITQ 1.0 fused norm/SiLU activation producers
+    .{ .name = "llama_fitq_fuse", .flags = &.{"-O3"} }, // Llama/Nanbeige exact-rounding fused norm/SwiGLU FITQ producers
+    .{ .name = "llama_dflash2", .flags = &.{"-O3"} }, // Llama/Nanbeige DFlash2 drafter kernels (conv2, full GQA, top-32, walk)
+    .{ .name = "fitq_moe", .flags = &.{"-O3"} }, // FITQ 1.0 uniform routed-expert kernels and plan split
+    .{ .name = "fitq_mix", .flags = &.{"-O3"} }, // FITQ 1.0 compact 1D mixed-code routed-expert kernels
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.

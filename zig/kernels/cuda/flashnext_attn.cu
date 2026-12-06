@@ -3,6 +3,7 @@
 // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -39,6 +40,8 @@ __device__ __forceinline__ int partner(int d, int half) {
 
 #include "flashnext_pages.cuh"
 
+#include "flashnext_attn_kv8.cuh"
+
 }  // namespace fn_attn
 
 using namespace fn_attn;
@@ -49,8 +52,8 @@ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* ro
     return pos < n ? rope3[axis * n + pos] : pos + delta;
 }
 
-// glue._attn_prep (text positions, bf16 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
-template <bool PAGED>
+// glue._attn_prep (row, head): heads normed, rounded, roped, rounded, stored; KV8: stored as kv8 rows.
+template <bool PAGED, bool KV8 = false>
 __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
                                                                const float* __restrict__ QW, const float* __restrict__ KW,
                                                                const float* __restrict__ IW, const float* __restrict__ INV,
@@ -83,10 +86,17 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
     if (head < NQ) {
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
     } else if (!index) {
-        const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
-        const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
-        KC[at + d] = out;
-        VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        if constexpr (KV8) {
+            static_assert(!PAGED, "8-bit caches keep whole windows");
+            const long long at = static_cast<long long>(pos) * kv8::row_bytes(NKV);
+            kv8::store(reinterpret_cast<uint8_t*>(KC) + at, head - NQ, NKV, d, __bfloat162float(out));
+            kv8::store(reinterpret_cast<uint8_t*>(VC) + at, head - NQ, NKV, d, bf(P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d]));
+        } else {
+            const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
+            const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
+            KC[at + d] = out;
+            VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        }
     } else {
         IQ[(static_cast<long long>(r) * NI + head - NQ - NKV) * IHD + d] = out;
     }
@@ -112,6 +122,29 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media(const __nv_
                                                                int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
     fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
                              delta, Pg{});
+}
+
+// fn_attn_prep and fn_attn_prep_media into kv8 rows (--kv-cache fp8): KC and VC are a window of kv8 rows.
+extern "C" __global__ void __launch_bounds__(256) fn_attn_prep8(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                                                const float* __restrict__ QW, const float* __restrict__ KW,
+                                                                const float* __restrict__ IW, const float* __restrict__ INV,
+                                                                __nv_bfloat16* __restrict__ Q, uint8_t* __restrict__ KC,
+                                                                uint8_t* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                int NI, int IHD, int HALF) {
+    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC),
+                                   IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_attn_prep8_media(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
+                                                                      const float* __restrict__ QW, const float* __restrict__ KW,
+                                                                      const float* __restrict__ IW, const float* __restrict__ INV,
+                                                                      __nv_bfloat16* __restrict__ Q, uint8_t* __restrict__ KC,
+                                                                      uint8_t* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                      __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                      int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
+    fn_attn_prep_body<false, true>(P, POS0, QW, KW, IW, INV, Q, reinterpret_cast<__nv_bfloat16*>(KC), reinterpret_cast<__nv_bfloat16*>(VC),
+                                   IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n, delta, Pg{});
 }
 
 // fn_attn_prep through a stream's page table: KC, VC and IKC are its arena's slot in page 0.
@@ -148,111 +181,22 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
     if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
 }
 
-// attention._pool, a block a completed block of RATIO indexer keys: their mean, rounded, normed and roped at its start.
-template <bool PAGED>
-__device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
-                                                              const int* __restrict__ POS0, const float* __restrict__ W,
-                                                              const float* __restrict__ INV, float eps, int R, int DI, int HALF,
-                                                              int RATIO, const int* rope3, int n, int delta,
-                                                              const Pg& pg) {
-    __shared__ float scratch[32];
-    __shared__ float xs[256];
-    const int p0 = POS0[0];
-    const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
-    if (RATIO * b + RATIO > p0 + R) return;
-    // the block's keys: rows RATIO * b on, or (PAGED) the same rows of its one page (a page holds whole blocks)
-    const __nv_bfloat16* keys = IKC + (PAGED ? page_row(pg, RATIO * b, pg.ptok, DI) : 0);
-    const long long first = PAGED ? 0 : static_cast<long long>(RATIO) * b;
-    float acc = bf(keys[first * DI + d]);
-    for (int k = 1; k < RATIO; ++k) acc = __fadd_rn(acc, bf(keys[(first + k) * DI + d]));
-    const float x = rbf(__fdiv_rn(acc, static_cast<float>(RATIO)));
-    xs[d] = x;
-    const float rinv = inv_rms(block_sum_serial(__fmul_rn(x, x), scratch), DI, eps);
-    const int p = partner(d, HALF);
-    const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), W[d]));
-    const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), W[p]));
-    const long long at = PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI;
-    POOLED[at + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, rope3, n, delta), INV));
-}
+#include "flashnext_attn_qsa.cuh"
 
-extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
-                                                              const int* __restrict__ POS0, const float* __restrict__ W,
-                                                              const float* __restrict__ INV, float eps, int R, int DI, int HALF,
-                                                              int RATIO) {
-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, Pg{});
-}
-
-extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool_media(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
-                                                              const int* __restrict__ POS0, const float* __restrict__ W,
-                                                              const float* __restrict__ INV, float eps, int R, int DI, int HALF,
-                                                              int RATIO, const int* rope3, int n, int delta) {
-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, Pg{});
-}
-
-// fn_qsa_pool through a stream's page table: IKC and POOLED are its arena's slot in page 0.
-extern "C" __global__ void __launch_bounds__(128)
-    fn_qsa_pool_paged(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
-                      const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
-                      float eps, int R, int DI, int HALF, int RATIO, Pg pg) {
-    fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, pg);
-}
-
-extern "C" __global__ void __launch_bounds__(128)
-    fn_qsa_pool_media_paged(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
-                            const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
-                            float eps, int R, int DI, int HALF, int RATIO, const int* rope3, int n, int delta,
-                            Pg pg) {
-    fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, pg);
-}
-
-// attention._scores, program (row, 64 blocks): the heads' sum of relu(q . k) / sqrt(DI), rows past TOP (DI 128).
-extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
-                                                                const int* __restrict__ POS0, float* __restrict__ SC, int NB, int HI,
-                                                                int RATIO, int TOP) {
-    constexpr int DI = 128;
-    __shared__ float qs[8][DI];
-    const int r = blockIdx.x, j = blockIdx.y;
-    const int complete = (POS0[0] + r + 1) / RATIO;
-    if (complete <= TOP || j * 64 >= complete) return;
-    for (int e = threadIdx.x; e < HI * DI; e += blockDim.x) qs[e / DI][e % DI] = bf(IQ[static_cast<long long>(r) * HI * DI + e]);
-    __syncthreads();
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float scale = __fsqrt_rn(static_cast<float>(DI));
-    uint2 raw[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int b = j * 64 + warp * 8 + i;
-        raw[i] = b < complete ? *reinterpret_cast<const uint2*>(POOLED + static_cast<long long>(b) * DI + 4 * lane) : make_uint2(0, 0);
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int b = j * 64 + warp * 8 + i;
-        if (b >= complete) break;
-        const __nv_bfloat16* kb = reinterpret_cast<const __nv_bfloat16*>(&raw[i]);
-        float total = 0.0f;
-        for (int h = 0; h < HI; ++h) {
-            float part = 0.0f;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) part = __fmaf_rn(bf(kb[e]), qs[h][4 * lane + e], part);
-            total = __fadd_rn(total, fmaxf(warp_sum(part), 0.0f));
-        }
-        if (lane == 0) SC[static_cast<long long>(r) * NB + b] = __fdiv_rn(total, scale);
-    }
-}
-
-// A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
+// A row, KV head and chunk: online softmax and partials; KV8: kv8 rows widened in registers, the same operands.
+template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
 __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
                                             const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
                                             int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA,
                                             Pg pg = {}) {
+    static_assert(!(KV8 && PAGED), "8-bit caches keep whole windows");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     typedef __nv_bfloat16 Row[HD + 8];
     Row* qs = reinterpret_cast<Row*>(smem_raw);                  // [QR] the row's query heads
     Row* tiles_kv = qs + QR;                                     // [NB][2][TK] each buffer's keys, then values
-    // ONE: one [TK] buffer, the tile's keys and then, once the scores are taken, its values (fewer bytes, more blocks)
+    // ONE: one [TK] buffer, the tile's keys and then, once the scores are taken, its values (fewer bytes, more
     __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + (ONE ? TK : NB * 2 * TK));
     __shared__ float red_m[4][QR], red_l[4][QR];
     __shared__ int key_ids[NB][TK];
@@ -283,21 +227,37 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         }
         __syncthreads();
         for (int pass = 0; pass < 2; ++pass) {
-            const __nv_bfloat16* src = pass == 0 ? KC : VC;
             Row* dst = tiles_kv + (buf * 2 + pass) * TK;
-            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
-                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
-                qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+            if constexpr (KV8) {
+                const uint8_t* src = reinterpret_cast<const uint8_t*>(pass == 0 ? KC : VC);
+                for (int e = threadIdx.x; e < TK * (HD / 16 + 1); e += blockDim.x) {
+                    const int k = e / (HD / 16 + 1);
+                    kv8::put(dst[k], src, key_ids[buf][k], hk, HK, e % (HD / 16 + 1));
+                }
+            } else {
+                const __nv_bfloat16* src = pass == 0 ? KC : VC;
+                for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+                    const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[buf][k];
+                    qmm_frag::cp16z(&dst[k][8 * v], src + (PAGED ? key_at[buf][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+                }
             }
             qmm_frag::commit();
         }
     };
     // ONE: the keys (pass 0) or the values (pass 1) of the tile whose ids are in key_ids[0], into the one buffer
     auto load_one = [&](int pass) {
-        const __nv_bfloat16* src = pass == 0 ? KC : VC;
-        for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
-            const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
-            qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+        if constexpr (KV8) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(pass == 0 ? KC : VC);
+            for (int e = threadIdx.x; e < TK * (HD / 16 + 1); e += blockDim.x) {
+                const int k = e / (HD / 16 + 1);
+                kv8::put(tiles_kv[k], src, key_ids[0][k], hk, HK, e % (HD / 16 + 1));
+            }
+        } else {
+            const __nv_bfloat16* src = pass == 0 ? KC : VC;
+            for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
+                const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
+                qmm_frag::cp16z(&tiles_kv[k][8 * v], src + (PAGED ? key_at[0][k] : (static_cast<long long>(max(key, 0)) * HK + hk) * HD) + 8 * v, key >= 0);
+            }
         }
         qmm_frag::commit();
     };
@@ -340,7 +300,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
 #pragma unroll
             for (int jt = 0; jt < JT; ++jt) {
                 uint32_t b[4];  // two k16 steps of the tile's 8 keys
-                qmm_frag::ldmatrix4(b, &kt[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
+                if constexpr (KV8) kv8::keys(b, kt[warp * 8 * JT + jt * 8 + g], ks, t);
+                else qmm_frag::ldmatrix4(b, &kt[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
                 qmm_frag::mma(s[jt], a0, b[0], b[1]);
                 qmm_frag::mma(s[jt], a1, b[2], b[3]);
             }
@@ -406,12 +367,22 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         for (int ks = 0; ks < TK / 16; ++ks) {
             uint32_t a[4];
             qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
+            if constexpr (KV8) {                           // o[q]'s columns: kv8::value_at's features
+                uint32_t b[4][4];
+                kv8::values(b, vt, ks, warp, lane);
 #pragma unroll
-            for (int q = 0; q < 8; q += 2) {
-                uint32_t b[4];  // two 8-column tiles of the values, transposed into the B layout
-                ldmatrix4t(b, &vt[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
-                qmm_frag::mma(o[q], a, b[0], b[1]);
-                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
+                for (int c = 0; c < 4; ++c) {
+                    qmm_frag::mma(o[2 * c], a, b[c][0], b[c][1]);
+                    qmm_frag::mma(o[2 * c + 1], a, b[c][2], b[c][3]);
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < 8; q += 2) {
+                    uint32_t b[4];  // two 8-column tiles of the values, transposed into the B layout
+                    ldmatrix4t(b, &vt[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
+                    qmm_frag::mma(o[q], a, b[0], b[1]);
+                    qmm_frag::mma(o[q + 1], a, b[2], b[3]);
+                }
             }
         }
         __syncthreads();
@@ -437,10 +408,18 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         const int i = g + 8 * h;
         if (i >= G) continue;
         const long long base = (static_cast<long long>(r) * NCH + cc) * H + hk * G + i;
+        if constexpr (KV8) {                               // o[2c] and o[2c + 1]: piece c's features 4t..4t+3
 #pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            float2 v = make_float2(o[q][2 * h], o[q][2 * h + 1]);
-            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = v;
+            for (int q = 0; q < 8; q += 2) {
+                const float4 v = make_float4(o[q][2 * h], o[q + 1][2 * h], o[q][2 * h + 1], o[q + 1][2 * h + 1]);
+                *reinterpret_cast<float4*>(PO + base * HD + kv8::value_at(warp, q, 2 * t)) = v;
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                float2 v = make_float2(o[q][2 * h], o[q][2 * h + 1]);
+                *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = v;
+            }
         }
         if (warp == 0 && t == 0) {
             PM[base] = m[h];
@@ -459,7 +438,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             for (int q = 0; q < 8; ++q)
 #pragma unroll
                 for (int e = 0; e < 2; ++e)
-                    OUT[row + warp * 64 + q * 8 + 2 * t + e] = __float2bfloat16_rn(__fdiv_rn(oo[q][2 * h + e], ll[h]));
+                    OUT[row + (KV8 ? kv8::value_at(warp, q, 2 * t + e) : warp * 64 + q * 8 + 2 * t + e)] = __float2bfloat16_rn(__fdiv_rn(oo[q][2 * h + e], ll[h]));
         }
     }
 }
@@ -474,16 +453,18 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks(const __nv_bflo
     attn_chunks<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
-// attn_chunks on one buffer, a row's chunks merged in place (prompt rows): OUT bf16 in PO's place, no partials.
+// attn_chunks with separate K/V buffers (VC overlaps Q@K^T + softmax), chunks merged in place (prompt rows).
 extern "C" __global__ void __launch_bounds__(128) fn_attn_fused(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                                                 const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                                                 float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH,
                                                                 float SCALE, int IDW, int QSA) {
-    attn_chunks<1, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
+    attn_chunks<1, false, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
 }
 
-// attn_chunks with one buffer, keys then values (17 to 256 rows: prompt chunks and wide decode rounds), the same sums.
+#include "flashnext_attn_rows2.cuh"
+
+// attn_chunks with one buffer, keys then values (17 to 256 rows: prompt chunks and wide decode rounds), the same
 extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                                                      const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                                                      float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
@@ -501,6 +482,26 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_ahead(const __n
                                                                        const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
                                                                        float SCALE, int IDW, int QSA) {
     attn_chunks<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+}
+
+// fn_attn_fused and fn_attn_chunks_one over kv8 rows (--kv-cache fp8): KC and VC are bytes. Decode rows' chunks over
+extern "C" __global__ void __launch_bounds__(128) fn_attn_fused8(const __nv_bfloat16* __restrict__ Q, const uint8_t* __restrict__ KC,
+                                                                 const uint8_t* __restrict__ VC, const int* __restrict__ POS0,
+                                                                 float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                                                                 float SCALE, int IDW, int QSA) {
+    attn_chunks<1, true, true, false, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0,
+                                            OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one8(const __nv_bfloat16* __restrict__ Q, const uint8_t* __restrict__ KC,
+                                                                      const uint8_t* __restrict__ VC, const int* __restrict__ POS0,
+                                                                      float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                                                      const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                      const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                      float SCALE, int IDW, int QSA) {
+    attn_chunks<1, true, false, false, true>(Q, reinterpret_cast<const __nv_bfloat16*>(KC), reinterpret_cast<const __nv_bfloat16*>(VC), POS0,
+                                             PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }
 
 // fn_attn_fused, fn_attn_chunks_one and fn_attn_chunks_ahead through a stream's page table: the same sums.
@@ -533,52 +534,58 @@ extern "C" __global__ void __launch_bounds__(128)
                                        pg);
 }
 
-// attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l.
+// attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l. GATE
+template <bool GATE = false>
 __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO, const float* __restrict__ PM,
                                                    const float* __restrict__ PL, const int* __restrict__ POS0,
                                                    __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
-                                                   const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA) {
+                                                   const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA,
+                                                   const __nv_bfloat16* __restrict__ P = nullptr,
+                                                   __nv_bfloat16* __restrict__ GOUT = nullptr, float* __restrict__ XS = nullptr,
+                                                   int PW = 0) {
     const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     int n = POS0[0] + r + 1;
     if (QSA && SPR[r] != 0) n = NKR[r];
     const int chunks = (n + CH - 1) / CH;
-    {
-        float m = -INFINITY, l = 0.0f, o = 0.0f;
-        for (int c = 0; c < chunks; ++c) {
-            const long long base = (static_cast<long long>(r) * NCH + c) * H + head;
-            const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
-            const bool active = cl > 0.0f;
-            const float next = active ? fmaxf(m, cm) : m;
-            const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
-            const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
-            o = __fmaf_rn(co, b, __fmul_rn(o, a));
-            l = __fmaf_rn(cl, b, __fmul_rn(l, a));
-            m = next;
-        }
-        OUT[(static_cast<long long>(r) * H + head) * HD + d] = __float2bfloat16_rn(__fdiv_rn(o, l));
+    float m = -INFINITY, l = 0.0f, o = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const long long base = (static_cast<long long>(r) * NCH + c) * H + head;
+        const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
+        const bool active = cl > 0.0f;
+        const float next = active ? fmaxf(m, cm) : m;
+        const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
+        const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
+        o = __fmaf_rn(co, b, __fmul_rn(o, a));
+        l = __fmaf_rn(cl, b, __fmul_rn(l, a));
+        m = next;
+    }
+    const __nv_bfloat16 merged = __float2bfloat16_rn(__fdiv_rn(o, l));
+    OUT[(static_cast<long long>(r) * H + head) * HD + d] = merged;
+    if constexpr (GATE) {
+        const float g = bf(P[static_cast<long long>(r) * PW + head * 2 * HD + HD + d]);
+        const float out = rbf(__fdiv_rn(bf(merged), __fadd_rn(1.0f, tf_exp(-g))));
+        GOUT[static_cast<long long>(r) * H * HD + head * HD + d] = __float2bfloat16_rn(out);
+        const float sum = warp_sum(out);
+        if ((d & 31) == 0) XS[static_cast<long long>(r) * (H * HD / 32) + head * (HD / 32) + d / 32] = sum;
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __restrict__ PO, const float* __restrict__ PM,
-                                                                const float* __restrict__ PL, const int* __restrict__ POS0,
-                                                                __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
-                                                                const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
-                                                                int QSA) {
+extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __restrict__ PO, const float* __restrict__ PM, const float* __restrict__ PL, const int* __restrict__ POS0, __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA) {
     fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
 }
 
-#include "flashnext_qsa_tile.cuh"
+// fn_attn_merge, then fn_attn_gate on its rows in the same program: one launch for the two.
+extern "C" __global__ void __launch_bounds__(256) fn_attn_merge_gate(const float* __restrict__ PO, const float* __restrict__ PM, const float* __restrict__ PL, const int* __restrict__ POS0, __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA, const __nv_bfloat16* __restrict__ P, __nv_bfloat16* __restrict__ GOUT, float* __restrict__ XS, int PW) {
+    fn_attn_merge_body<true>(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA, P, GOUT, XS, PW);
+}
 
-// The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).
-template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__,
-    const int* __restrict__, float* __restrict__, int, int, int, int);
+#include "flashnext_qsa_tile.cuh"
+template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__, const int* __restrict__, float* __restrict__, int, int, int, int);
 
 // qsa_tile::scores<8, 4> through a stream's page table: POOLED is its arena's slot in page 0, the same sums.
-extern "C" __global__ void __launch_bounds__(256)
-    fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
-                        const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
-                        Pg pg) {
+extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED, const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows, Pg pg) {
     qsa_tile::scores_body<8, 4, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
 }
 
 #include "flashnext_attn_lanes.cuh"
+#include "flashnext_attn_pairs.cuh"

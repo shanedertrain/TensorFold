@@ -100,15 +100,17 @@ pub fn segPre(s: *Seg, m: *Model, i: usize) !void {
         if (s.pending) s.cur = 1 - s.cur;
         s.pending = false;
         const pp = &m.ple;
-        var tabs: [2 + 3 * GROUPS]Buf = undefined;
-        tabs[0] = b.pids;
-        tabs[1] = pp.starts;
-        for (0..3 * GROUPS) |j| tabs[2 + j] = pp.tables[j];
-        if (r.fsr) |stream| if (try stream.tables(r, b.pids, rows)) |staged| {
-            tabs = staged;
-        };
-        var cp: [2]variants.Const = undefined;
-        try r.callRows("qa_ple_lookup@ple", rows, &tabs, &.{b.emb}, try variants.oneRow(r, "qa_ple_lookup@ple", variants.width(&cp, "BITS", "GS", pp.w)));
+        if (pp.fitq) |tab| try p.fitq.?.ple(p, tab, rows) else {
+            var tabs: [2 + 3 * GROUPS]Buf = undefined;
+            tabs[0] = b.pids;
+            tabs[1] = pp.starts;
+            for (0..3 * GROUPS) |j| tabs[2 + j] = pp.tables[j];
+            if (r.fsr) |stream| if (try stream.tables(r, b.pids, rows)) |staged| {
+                tabs = staged;
+            };
+            var cp: [2]variants.Const = undefined;
+            try r.callRows("qa_ple_lookup@ple", rows, &tabs, &.{b.emb}, try variants.oneRow(r, "qa_ple_lookup@ple", variants.width(&cp, "BITS", "GS", pp.w)));
+        }
         if (pp.scale) |sc| sc.apply(r.enc, b.emb, rows * D, r.serial);
         p.qmm(b.emb, p.ple_kv, D, 12800, rows, b.kvp, 0);
         try r.callRows("q4_ple_gate@ple", rows, &.{ b.kvp, b.h[s.cur], pp.ks, pp.qs, pp.cs, t.eps }, &.{ b.gated, .{ .b = b.cin.b, .off = PLE_TAIL * WIDE * 2 } }, null);
@@ -120,6 +122,7 @@ pub fn segPre(s: *Seg, m: *Model, i: usize) !void {
         try r.callRows("q4_hc_norm_grouped#[10240]", rows, &.{ b.h[s.cur], b.inj_m, b.ydown, b.wts, b.lg }, &.{ b.h[1 - s.cur], b.ssp }, null);
     }
     s.cur = 1 - s.cur;
+    if (m.taps) |tp| tp.at(r, b.h[s.cur], rows, i, s.pos);
     p.hc(m, b.h[s.cur], L.ahc, rows, b.inj_a);
 }
 
@@ -296,9 +299,11 @@ pub const Hooks = struct {
         const s = h.at(l);
         const b = &s.p.b;
         const m = h.m;
-        var ce: [2]variants.Const = undefined;
-        const ev = try variants.oneRow(s.p.r, "qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w));
-        try s.p.r.callRows("qa_embed_rows@embed", s.rows, &.{ b.ids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.h[0]}, ev);
+        if (m.fitq_embed) |fe| s.p.r.fitq.?.embedStreams(s.p.r, fe, b.ids, s.rows, b.h[0]) else {
+            var ce: [2]variants.Const = undefined;
+            const ev = try variants.oneRow(s.p.r, "qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w));
+            try s.p.r.callRows("qa_embed_rows@embed", s.rows, &.{ b.ids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.h[0]}, ev);
+        }
         if (m.vis) |v| for (v.spans) |sp| if (vis_prompt.VisPrompt.overlap(sp, s.pos, s.rows)) |o| { // the image rows
             const row = WIDE * 2; // the embedding's row: a copy for each of the four streams
             s.p.copyWords(.{ .b = v.rows, .off = o[1] * row }, b.h[0].at(o[0] * row), o[2] * row / 4);
@@ -331,6 +336,7 @@ pub const Hooks = struct {
     pub fn finish(h: *Hooks, l: *segments.Lane) !void {
         const s = h.at(l);
         const p = s.p;
+        if (p.fitq) |f| try f.joinStaging();
         const r = p.r;
         const b = &p.b;
         const m = h.m;

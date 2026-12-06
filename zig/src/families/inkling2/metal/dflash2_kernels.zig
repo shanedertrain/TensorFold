@@ -25,7 +25,20 @@ pub const BlockQkvArgs = extern struct { rows: u32, block: u32, pos0: u32, eps: 
 pub const AttendArgs = extern struct { rows: u32, anchor: u32, from: u32, lo: u32, retained: u32, keys: u32, window: u32, ring: u32, chunks: u32, scale: f32 };
 pub const ActArgs = extern struct { count: u32 };
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
+pub const RemapArgs = extern struct { count: u32, vocab: u32 };
 pub const WalkArgs = extern struct { slots: u32, rank: u32, top: u32, vocab: u32, softcap: f32 };
+
+const remap_source =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct Df2RemapArgs { uint count, vocab; };
+    \\[[kernel]] void tf_ink2_df2_remap_ids(device uint* ids [[buffer(0)]], const device uint* map [[buffer(1)]],
+    \\    constant Df2RemapArgs& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    \\  if (i >= a.count) return;
+    \\  const uint id = ids[i];
+    \\  if (id < a.vocab) ids[i] = map[id];
+    \\}
+;
 
 pub const Kind = enum {
     embed,
@@ -75,6 +88,7 @@ pub const Pipelines = struct {
     silu_mul: mtl.Pipeline,
     topk16: mtl.Pipeline,
     walk: mtl.Pipeline,
+    remap_ids: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.inkling2_dflash2);
@@ -83,16 +97,21 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
         defer lib.deinit();
+        const rlib = try mtl.Library.fromSource(device, remap_source, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
+        defer rlib.deinit();
         var out: Pipelines = undefined;
         var made: usize = 0;
-        errdefer inline for (@typeInfo(Pipelines).@"struct".field_names, 0..) |name, i| {
-            if (made > i) @field(out, name).deinit();
-        };
-        inline for (@typeInfo(Pipelines).@"struct".field_names, 0..) |name, i| {
+        errdefer {
+            inline for (@typeInfo(Kind).@"enum".field_names, 0..) |name, i| {
+                if (made > i) @field(out, name).deinit();
+            }
+        }
+        inline for (@typeInfo(Kind).@"enum".field_names, 0..) |name, i| {
             const kind: Kind = @fromBackingInt(@intCast(i));
             @field(out, name) = try mtl.Pipeline.init(device, lib, kind.symbol(), false);
             made += 1;
         }
+        out.remap_ids = try mtl.Pipeline.init(device, rlib, "tf_ink2_df2_remap_ids", false);
         return out;
     }
 
@@ -195,6 +214,13 @@ pub fn topk16(p: *const Pipelines, e: mtl.ComputeEncoder, logits: Ref, vals: Ref
     e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(512, 1, 1));
 }
 
+pub fn remapIds(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, map: Ref, a: RemapArgs) void {
+    e.setPipeline(p.remap_ids);
+    bind(e, &.{ ids, map });
+    e.setValue(a, 2);
+    e.dispatchThreads(mtl.Size.of(a.count, 1, 1), mtl.Size.of(64, 1, 1));
+}
+
 pub fn walk(p: *const Pipelines, e: mtl.ComputeEncoder, vals: Ref, ids: Ref, hid: Ref, pred: Ref, succ: Ref, seq: Ref, a: WalkArgs) void {
     e.setPipeline(p.walk);
     bind(e, &.{ vals, ids, hid, pred, succ });
@@ -211,5 +237,6 @@ test "DFlash2 kernel argument ABI sizes match Metal structs" {
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(BlockQkvArgs));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(AttendArgs));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(TopkArgs));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(RemapArgs));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(WalkArgs));
 }

@@ -1,7 +1,7 @@
 //! LFM3 checkpoint admission checks without Metal compilation or model execution.
 const std = @import("std");
 
-pub fn steps(b: *std.Build, all: *std.Build.Step) void {
+pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, strip: bool, all: *std.Build.Step) void {
     const st = b.createModule(.{
         .root_source_file = b.path("zig/src/core/safetensors.zig"),
         .target = b.graph.host,
@@ -59,10 +59,12 @@ pub fn steps(b: *std.Build, all: *std.Build.Step) void {
     b.step("test-lfm3-prefill-host", "LFM3 prompt cancellation, yield and progress without a GPU").dependOn(&prefill_run.step);
     checks.dependOn(&prefill_run.step);
     all.dependOn(checks);
-    const tool = b.addExecutable(.{ .name = "tf-lfm3-check", .root_module = b.createModule(.{
+    // a debug build: under strip, LLVM also drops the symbol table Zig's own x86_64 backend keeps
+    const tool = b.addExecutable(.{ .name = "tf-lfm3-check", .use_llvm = if (strip) true else null, .root_module = b.createModule(.{
         .root_source_file = b.path("zig/lfm3_check.zig"),
-        .target = b.graph.host,
+        .target = target,
         .link_libc = true,
+        .strip = strip,
         .imports = &.{.{ .name = "safetensors", .module = st }},
     }) });
     b.installArtifact(tool);

@@ -26,11 +26,16 @@ pub fn warmQuiet(comptime F: type) u64 {
     return if (@hasDecl(F, "warm_quiet")) F.warm_quiet else 0;
 }
 
+/// Whether the family keeps a finished reply's state for the next turn via `lanes.stream.Reuse.end`.
+pub fn replyEnds(comptime F: type) bool {
+    return @hasDecl(F, "snap_reply_end") and F.snap_reply_end;
+}
+
 /// Native CUDA families own their grid, independently of the server's template chunk starts.
 pub fn passRules(comptime F: type, prompt_rows: u32) api.prompt_cache.Rules {
     var rules = cacheRules(F);
     rules.chunk = prompt_rows;
-    if (@hasDecl(F, "snap_repeat_min")) rules.repeat_min = if (std.c.getenv("TF_FLASHNEXT_REPEAT_CACHE")) |v| (if (std.mem.eql(u8, std.mem.span(v), "0")) 0 else F.snap_repeat_min) else F.snap_repeat_min;
+    if (@hasDecl(F, "snap_repeat_min")) rules.repeat_min = F.snap_repeat_min;
     // Opt-in until a served A/B shows the extra marks pay: TF_PROMPT_INTERMEDIATE=1 enables the family's ladder.
     if (rules.intermediate > 0 and !(@import("sys").environment.read(bool, "TF_PROMPT_INTERMEDIATE", false) catch false)) rules.intermediate = 0;
     // A chunk-invariant family resumes at every request start, so its cache cuts there too; others keep it off.

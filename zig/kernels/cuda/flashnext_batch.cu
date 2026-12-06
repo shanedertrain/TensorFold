@@ -16,7 +16,7 @@ extern "C" __global__ void fn_sum_slices(const float* __restrict__ part, void* _
     else reinterpret_cast<float*>(out)[i] = acc;
 }
 
-// Shifts the last-`taps`-rows window [taps, c] in place past `rows`, n rows `stride` apart (conv history, n-gram tail).
+// Shifts the last-`taps`-rows window [taps, c] in place past `rows`, n rows `stride` apart (conv history, n-gram
 static __device__ __forceinline__ void shift_window(__nv_bfloat16* __restrict__ win, const __nv_bfloat16* __restrict__ rows,
                                                    long long stride, int n, int taps, int c) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -72,7 +72,7 @@ static __device__ __forceinline__ float conv_act(const __nv_bfloat16* __restrict
 }
 }  // namespace fn_gdn
 
-// A layer's pending-row log: log_rows rows of k [NK, DK], v [NV, DV], decay and beta [NV, 2], fp32; ctl first | n << 16
+// A layer's pending-row log: log_rows rows of k [NK, DK], v [NV, DV], decay and beta [NV, 2], fp32; ctl first | n <<
 namespace fn_late {
 using namespace fn_gdn;
 static __device__ __forceinline__ const float* vs(const float* log, int log_rows) { return log + (size_t)log_rows * NK * DK; }
@@ -145,72 +145,16 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
     gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
-// The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
+#include "flashnext_gdn_tpr.cuh"
+#include "flashnext_gdn_chunk.cuh"
+#include "flashnext_gdn_rows8.cuh"
+
+// The chain through the chunk from state_in to state_out (in place, or apart for a rollback): 8 threads a state row.
 template <int NK, int NV>
 static __device__ __forceinline__ void gdn_rows(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    using namespace fn_gdn;
-    const int hv = blockIdx.x, hk = hv / (NV / NK), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = blockIdx.y * 16 + warp * 4;
-    const size_t sbase = (size_t)hv * DV * DK;
-    float s[4][4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
-    float kk[4], qq[4], vv[4], g = 0.0f, beta = 0.0f;
-    auto load = [&](int r, float (&k_)[4], float (&q_)[4], float (&v_)[4], float& g_, float& b_) {
-        const float4 k4 = *reinterpret_cast<const float4*>(kn + ((size_t)r * NK + hk) * DK + lane * 4);
-        const float4 q4 = *reinterpret_cast<const float4*>(qn + ((size_t)r * NK + hk) * DK + lane * 4);
-        const float4 v4 = *reinterpret_cast<const float4*>(v + (size_t)r * NV * DV + hv * DV + row0);
-        k_[0] = k4.x; k_[1] = k4.y; k_[2] = k4.z; k_[3] = k4.w;
-        q_[0] = q4.x; q_[1] = q4.y; q_[2] = q4.z; q_[3] = q4.w;
-        v_[0] = v4.x; v_[1] = v4.y; v_[2] = v4.z; v_[3] = v4.w;
-        g_ = gb[((size_t)r * NV + hv) * 2];
-        b_ = gb[((size_t)r * NV + hv) * 2 + 1];
-    };
-    if (rows > 0) load(0, kk, qq, vv, g, beta);
-    for (int r = 0; r < rows; ++r) {
-        float nk[4], nq[4], nv[4], ng = 0.0f, nb = 0.0f;
-        if (r + 1 < rows) load(r + 1, nk, nq, nv, ng, nb);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float kv = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                s[j][i] = s[j][i] * g;
-                kv = kv + s[j][i] * kk[i];
-            }
-            kv = warp_sum(kv);
-            const float delta = (vv[j] - kv) * beta;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[j][i] = s[j][i] + kk[i] * delta;
-        }
-        float o4[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float o = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
-            o4[j] = bf(warp_sum(o));
-        }
-        if (lane == 0) *reinterpret_cast<float4*>(ys_out + ((size_t)r * NV + hv) * DV + row0) = make_float4(o4[0], o4[1], o4[2], o4[3]);
-        if (r + 1 < rows) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kk[i] = nk[i];
-                qq[i] = nq[i];
-                vv[i] = nv[i];
-            }
-            g = ng;
-            beta = nb;
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
+    gdn_r8::chain<NK, NV, false>(qn, kn, v, gb, nullptr, 1, 0, state_in, nullptr, state_out, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
@@ -225,66 +169,12 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
     gdn_rows<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
-// A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
+// A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows'
 static __device__ __forceinline__ void gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    using namespace fn_gdn;
-    const int hv = blockIdx.x, hk = hv / (NV / NK), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = blockIdx.y * 16 + warp * 4;
-    const size_t sbase = (size_t)hv * DV * DK;
-    const float* vl = fn_late::vs(log, log_rows);
-    const float* gl = fn_late::gbs(log, log_rows);
-    const unsigned first = *ctl & 0xffffu, np = *ctl >> 16;
-    float s[4][4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
-    const unsigned total = np + (unsigned)rows;
-    for (unsigned p = 0; p < total; ++p) {
-        if (p == np && (int)np > store_above) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-#pragma unroll
-                for (int i = 0; i < 4; ++i) state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
-        }
-        const size_t lr = (first + p) % (unsigned)log_rows;
-        const float4 k4 = *reinterpret_cast<const float4*>(log + (lr * NK + hk) * DK + lane * 4);
-        const float4 v4 = *reinterpret_cast<const float4*>(vl + lr * NV * DV + hv * DV + row0);
-        const float kk[4] = {k4.x, k4.y, k4.z, k4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
-        const float g = gl[(lr * NV + hv) * 2], beta = gl[(lr * NV + hv) * 2 + 1];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float kv = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                s[j][i] = s[j][i] * g;
-                kv = kv + s[j][i] * kk[i];
-            }
-            kv = warp_sum(kv);
-            const float delta = (vv[j] - kv) * beta;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[j][i] = s[j][i] + kk[i] * delta;
-        }
-        if (p < np) continue;
-        const int r = (int)(p - np);
-        const float4 q4 = *reinterpret_cast<const float4*>(qn + ((size_t)r * NK + hk) * DK + lane * 4);
-        const float qq[4] = {q4.x, q4.y, q4.z, q4.w};
-        float o4[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float o = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
-            o4[j] = bf(warp_sum(o));
-        }
-        if (lane == 0) *reinterpret_cast<float4*>(ys_out + ((size_t)r * NV + hv) * DV + row0) = make_float4(o4[0], o4[1], o4[2], o4[3]);
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
+    gdn_r8::chain<fn_gdn::NK, fn_gdn::NV, true>(qn, log, fn_late::vs(log, log_rows), fn_late::gbs(log, log_rows), ctl,
+                                                log_rows, store_above, state_in, state_in, state_out, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
@@ -378,7 +268,95 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
     gdn_norm<8, 24>(ys_in, P, norm_w, eps, out, xs);
 }
 
-// ---- sparse attention (QSA): each row's blocks ----------------------------------------------------------------------
+// ---- the conv window's step carried by the gated norm (it runs after the chain: nothing reads the window any more)
+
+// One window channel c moved on past `rows` projection rows as shift_window moves it (W = TAPS - 1 rows, C
+namespace fn_wstep {
+using namespace fn_gdn;
+constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW, W = TAPS - 1, WORDS = PW * 2 / 16;  // a projection row's 16-byte
+static_assert(PW * 2 % 16 == 0, "a projection row is whole 16-byte words");
+template <int NK_ = NK, int NV_ = NV>
+__device__ __forceinline__ void channel(int c, __nv_bfloat16* win, const __nv_bfloat16* proj, int rows, __nv_bfloat16* keep_hist) {
+    constexpr int C_ = G<NK_, NV_>::C, PW_ = G<NK_, NV_>::PW;
+    const __nv_bfloat16 o0 = win[c], o1 = win[C_ + c], o2 = win[2 * C_ + c];
+    if (keep_hist) {
+        keep_hist[c] = o0;
+        keep_hist[C_ + c] = o1;
+        keep_hist[2 * C_ + c] = o2;
+    }
+#pragma unroll
+    for (int j = 0; j < W; ++j) {
+        const int src = j + rows;  // row src of [window (W rows); the rows]
+        win[j * C_ + c] = src < W ? (src == 0 ? o0 : src == 1 ? o1 : o2) : proj[(size_t)(src - W) * PW_ + c];
+    }
+}
+static_assert(W == 3, "channel() holds the window's three rows");
+}  // namespace fn_wstep
+
+// fn_gdn_norm, then the pass's conv-window step on the launch's threads: fn_shift_window over the `gridDim.x` rows
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_shift(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, __nv_bfloat16* win, __nv_bfloat16* keep_proj,
+        __nv_bfloat16* keep_hist) {
+    gdn_norm<16, 48>(ys_in, P, norm_w, eps, out, xs);
+    const int i = (blockIdx.x * gridDim.y + blockIdx.y) * blockDim.x + threadIdx.x;
+    const int nthr = gridDim.x * gridDim.y * blockDim.x, rows = gridDim.x;
+    for (int c = i; c < fn_wstep::C; c += nthr) fn_wstep::channel(c, win, P, rows, keep_hist);
+    if (keep_proj)
+        for (int w = i; w < rows * fn_wstep::WORDS; w += nthr) reinterpret_cast<uint4*>(keep_proj)[w] = reinterpret_cast<const uint4*>(P)[w];
+}
+
+// fn_gdn_norm over a shared pass's rows, then every lane's conv-window step and keep (fn_gdn_lanes_keep's copies and
+template <int NK_, int NV_>
+__device__ __forceinline__ void gdn_lanes_norm_body(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes& t) {
+    constexpr int C_ = fn_gdn::G<NK_, NV_>::C, PW_ = fn_gdn::G<NK_, NV_>::PW, WORDS_ = PW_ * 2 / 16;
+    static_assert(PW_ * 2 % 16 == 0, "a projection row is whole 16-byte words");
+    const int total_r = t.n > 0 ? (t.l[t.n - 1].row0 + t.l[t.n - 1].rows) : 0;
+    if ((int)blockIdx.x < total_r) gdn_norm<NK_, NV_>(ys_in, P, norm_w, eps, out, xs);
+    else { const size_t off = ((size_t)blockIdx.x * NV_ + blockIdx.y) * fn_gdn::DV + threadIdx.x; out[off] = __float2bfloat16_rn(0.0f); if ((threadIdx.x & 31) == 0) xs[off >> 5] = 0.0f; }
+    const int i = (blockIdx.x * gridDim.y + blockIdx.y) * blockDim.x + threadIdx.x;
+    const int nthr = gridDim.x * gridDim.y * blockDim.x;
+    for (int p = i; p < t.n * C_; p += nthr) {
+        const fn_lanes::Lane& l = t.l[p / C_];
+        fn_wstep::channel<NK_, NV_>(p % C_, l.conv, l.proj, l.rows, l.keep_hist);
+    }
+    for (int w = i; w < total_r * WORDS_; w += nthr) {
+        const int r = w / WORDS_;
+        int k = 0;
+        while (k + 1 < t.n && t.l[k + 1].row0 <= r) ++k;
+        const fn_lanes::Lane& l = t.l[k];
+        const int lw = w - l.row0 * WORDS_;
+        if (l.keep_proj) reinterpret_cast<uint4*>(l.keep_proj)[lw] = reinterpret_cast<const uint4*>(l.proj)[lw];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes t) {
+    gdn_lanes_norm_body<16, 48>(ys_in, P, norm_w, eps, out, xs, t);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_h8(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes t) {
+    gdn_lanes_norm_body<8, 24>(ys_in, P, norm_w, eps, out, xs, t);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes* t) {
+    gdn_lanes_norm_body<16, 48>(ys_in, P, norm_w, eps, out, xs, *t);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p_h8(
+        const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes* t) {
+    gdn_lanes_norm_body<8, 24>(ys_in, P, norm_w, eps, out, xs, *t);
+}
+
+// ---- sparse attention (QSA): each row's blocks
 
 // attention._select's order-preserving key of a block score: negative floats flipped, positive ones topped.
 __device__ __forceinline__ uint32_t fn_qsa_key(float v) {
@@ -412,7 +390,7 @@ __device__ __forceinline__ int fn_block_scan(int v, int* warp_sums, int* total) 
     return v;
 }
 
-// A radix pass's cut by one warp (8 bins a lane): the highest bin whose suffix sum reaches need, and how many it gives.
+// A radix pass's cut by one warp (8 bins a lane): the highest bin whose suffix sum reaches need, and how many it
 __device__ __forceinline__ void fn_qsa_bin_cut(const int* hist, int need, uint32_t cut, int shift, uint32_t* cut_s, int* need_s) {
     const int lane = threadIdx.x & 31;
     int c[8], local = 0;
@@ -554,8 +532,11 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const flo
                                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb,
                                                                        int idw, int top, int ratio) {
     constexpr int MAX = 32;
-    fn_qsa_select_body(sc, LI + LI[4 * MAX + blockIdx.x], ids, nkr, spr, nb, idw, top, ratio);
+    const int l = LI[4 * MAX + blockIdx.x];
+    if (l < 0) return;
+    fn_qsa_select_body(sc, LI + l, ids, nkr, spr, nb, idw, top, ratio);
 }
+#include "flashnext_qsa_select_fast.cuh"
 
 // Training or a live pocket requests the ordered FP32 expert sum.
 extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float* __restrict__ wts, float* __restrict__ out,
@@ -568,6 +549,29 @@ extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float* 
     out[static_cast<long long>(r) * d + col] = acc;
 }
 
+// Serving TP2 masked FP32 expert sum: skips unowned routed slots (picks_ep >= skip) and optional shared slot without
+extern "C" __global__ void fn_moe_sum_masked(const float* __restrict__ y, const float* __restrict__ wts,
+                                             const int* __restrict__ picks_ep,
+                                             const __nv_bfloat16* __restrict__ shared_bf16, float* __restrict__ out,
+                                             int d, int slots, int skip, int has_shared) {
+    const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= d) return;
+    const int routed = slots - 1;
+    float acc = 0.0f;
+    for (int k = 0; k < routed; ++k) {
+        const int at = r * slots + k;
+        if (picks_ep[at] < skip) acc = __fmaf_rn(y[static_cast<long long>(at) * d + col], wts[at], acc);
+    }
+    if (has_shared) {
+        const int at = r * slots + routed;
+        const float sv = shared_bf16 != nullptr
+                             ? __bfloat162float(shared_bf16[static_cast<long long>(r) * d + col])
+                             : y[static_cast<long long>(at) * d + col];
+        acc = __fmaf_rn(sv, wts[at], acc);
+    }
+    out[static_cast<long long>(r) * d + col] = acc;
+}
+
 // dst [rows, width] (rows dst_pitch apart) = the columns src [rows, width] (src_pitch apart), 16-bit values.
 extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long long src_pitch, uint16_t* __restrict__ dst,
                                         long long dst_pitch, int width) {
@@ -575,7 +579,7 @@ extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long l
     if (col < width) dst[r * dst_pitch + col] = src[r * src_pitch + col];
 }
 
-// A rank's picks as its experts' ids: first..first+local-1 become 0..local-1, any other id (the shared slot too) local.
+// A rank's picks as its experts' ids: first..first+local-1 become 0..local-1, any other id (the shared slot too)
 extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int local) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -583,7 +587,14 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
     out[i] = p >= first && p < first + local ? p - first : local;
 }
 
-#include "flashnext_gdn_tpr.cuh"
-
-// The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
+// Rank picks owning every stride-th expert from first: maps in-rank ids to [0, local), else local.
+extern "C" __global__ void fn_ep_picks_strided(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int stride, int local) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int d = picks[i] - first;
+    out[i] = d >= 0 && d % stride == 0 && d / stride < local ? d / stride : local;
+}
+// The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through
 #include "flashnext_gdn_fused.cuh"
+
+#include "flashnext_ngram.cuh"

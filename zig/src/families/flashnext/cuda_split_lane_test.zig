@@ -141,7 +141,7 @@ const Rig = struct {
     }
 
     fn pass(r: *Rig, rows: usize, collective: bool) batch.Pass(void) {
-        const m: parts.Model = .{ .collective = if (collective) &r.c else null, .table_w = 0, .table_s = 0, .table_b = 0, .layers = &.{}, .mixer = undefined, .head = undefined, .ngram = undefined };
+        const m: parts.Model = .{ .collective = if (collective) &r.c else null, .table = .{}, .layers = &.{}, .mixer = undefined, .head = undefined, .ngram = undefined };
         return .{ .gpa = std.testing.allocator, .io = undefined, .stream = .{ .d = &r.d, .handle = null }, .tri = {}, .k = &r.k, .s = &r.s, .m = m, .seq = undefined, .hooks = undefined, .rows = rows };
     }
 
@@ -285,7 +285,10 @@ test "shared expert composition keeps whole direct slots and split full-K output
         native.shared_width = wt.moe_w;
         const width: usize = if (split) wt.moe_w / 2 else wt.moe_w;
         const columns: usize = if (split) dims / 2 else dims;
-        for (0..3) |i| native.shared[i].native = cuda.modelopt.bf16Weight(0x2000, if (i == 2) columns else width, if (i == 2) wt.moe_w else dims);
+        for (0..3) |i| {
+            native.shared[i].fitq = null;
+            native.shared[i].native = cuda.modelopt.bf16Weight(0x2000, if (i == 2) columns else width, if (i == 2) wt.moe_w else dims);
+        }
         var self: Self = .{ .k = &r.k, .s = &r.s, .m = r.pass(n, true).m, .stream = .{ .d = &r.d, .handle = null }, .tri = .{ .own = &glue } };
         Rec.n = 0;
         try @import("cuda_shared_split.zig").run(&self, &native, n);
@@ -336,7 +339,10 @@ test "shared expert composition keeps whole direct slots and split full-K output
     native.rank = 0;
     native.split_shared = false;
     native.shared_width = wt.moe_w;
-    for (0..3) |i| native.shared[i].native = cuda.modelopt.bf16Weight(0x2000, if (i == 2) dims else wt.moe_w, if (i == 2) wt.moe_w else dims);
+    for (0..3) |i| {
+        native.shared[i].fitq = null;
+        native.shared[i].native = cuda.modelopt.bf16Weight(0x2000, if (i == 2) dims else wt.moe_w, if (i == 2) wt.moe_w else dims);
+    }
     native.shared[2].native.?.npad += 1;
     var self: Self = .{ .k = &r.k, .s = &r.s, .m = r.pass(64, true).m, .stream = .{ .d = &r.d, .handle = null }, .tri = .{ .own = &glue } };
     Rec.n = 0;

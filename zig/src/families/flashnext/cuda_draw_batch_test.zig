@@ -109,7 +109,7 @@ test "Flash Next batch draws: a later bad row keeps stream publication order and
     try t.expectEqualSlices(u32, &.{ 3, 2 }, D.grids[0..D.launches]);
 }
 
-test "Flash Next batch draws: all 64 verify rows share one reduction without using a draft's 32-row scratch" {
+test "Flash Next batch draws: all 128 verify rows share one reduction without using a draft's 32-row scratch" {
     var driver = D.driver();
     defer cuda.download_stage.closeDriver(&driver);
     var h = try f.head(&driver);
@@ -117,18 +117,26 @@ test "Flash Next batch draws: all 64 verify rows share one reduction without usi
     var host: [1]u16 = undefined;
     var x = f.draft(&driver, &host);
     var y = f.draft(&driver, &host);
+    var z = f.draft(&driver, &host);
+    var w = f.draft(&driver, &host);
     x.rows = 32;
     y.rows = 32;
+    z.rows = 32;
+    w.rows = 32;
     D.best = f.reduction(1, 2, 17);
-    var first: [32]u32 = undefined;
-    var second: [32]u32 = undefined;
+    var out0: [32]u32 = undefined;
+    var out1: [32]u32 = undefined;
+    var out2: [32]u32 = undefined;
+    var out3: [32]u32 = undefined;
     const st: cuda.Stream = .{ .d = &driver, .handle = null };
-    try batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second });
-    try t.expectEqualSlices(u32, &@as([32]u32, @splat(17)), &first);
-    try t.expectEqualSlices(u32, &first, &second);
-    try t.expectEqualSlices(u32, &.{64}, D.grids[0..D.launches]);
+    try batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y, &z, &w }, &.{ null, null, null, null }, &.{ &.{}, &.{}, &.{}, &.{} }, &.{ &out0, &out1, &out2, &out3 });
+    try t.expectEqualSlices(u32, &@as([32]u32, @splat(17)), &out0);
+    try t.expectEqualSlices(u32, &out0, &out1);
+    try t.expectEqualSlices(u32, &out0, &out2);
+    try t.expectEqualSlices(u32, &out0, &out3);
+    try t.expectEqualSlices(u32, &.{128}, D.grids[0..D.launches]);
     try t.expectEqual(@as(usize, 1), D.waits);
     try t.expectEqual(@as(usize, 1), D.reads);
-    y.rows = 33;
-    try t.expectError(error.ProposalScoreShape, batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second }));
+    w.rows = 33;
+    try t.expectError(error.ProposalScoreShape, batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y, &z, &w }, &.{ null, null, null, null }, &.{ &.{}, &.{}, &.{}, &.{} }, &.{ &out0, &out1, &out2, &out3 }));
 }

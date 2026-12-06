@@ -16,6 +16,9 @@ pub const Owned = struct {
     split_shared: bool = false,
     /// The shared expert's intermediate width: its gate_proj's rows (cuda_widths.zig's supported shared widths).
     shared_width: usize = wt.moe_w,
+    /// What this rank holds of the layer's shared expert at two cards (cuda_shared_plan); whole elsewhere.
+    shared_part: @import("cuda_shared_plan.zig").Part = .whole,
+    fitq: ?@import("cuda_fitq_experts.zig").Layer = null, // a FITQ folder's routed experts (experts.format .fitq)
 
     pub fn free(self: *Owned) void {
         if (self.tfq3) |*t| t.deinit();
@@ -23,6 +26,7 @@ pub const Owned = struct {
         if (self.tfq3_tables) |*b| b.free();
         self.experts.free();
         for (&self.shared) |*p| p.free();
+        if (self.fitq) |*f| f.free();
     }
 };
 

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 
 #include "common/qmm_frag.cuh"
+#include "kv_int8_p5.cuh"
 
 namespace ink2 {
 
@@ -43,6 +44,7 @@ __device__ __forceinline__ void clip(float* x, float thr) {
 }
 
 // Per row and head: q = clip(q * q_scale) (* tau), rel = clip(rel * rel_scale) (* tau), k = clip(k), v = rms(v).
+template <bool KV_I8 = false>
 __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
                                         const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
                                         const uint16_t* __restrict__ q_scale, const uint16_t* __restrict__ rel_scale,
@@ -57,11 +59,18 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
     float x[4];
     if (y < heads) {
-        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_raw + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4));
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(q_scale + y * kDim + lane * 4));
+        x[0] = bf(static_cast<uint16_t>(qv.x & 0xffffu)) * bf(static_cast<uint16_t>(sv.x & 0xffffu));
+        x[1] = bf(static_cast<uint16_t>(qv.x >> 16)) * bf(static_cast<uint16_t>(sv.x >> 16));
+        x[2] = bf(static_cast<uint16_t>(qv.y & 0xffffu)) * bf(static_cast<uint16_t>(sv.y & 0xffffu));
+        x[3] = bf(static_cast<uint16_t>(qv.y >> 16)) * bf(static_cast<uint16_t>(sv.y >> 16));
         clip(x, qk_clip);
-        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+        uint16_t qd[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qd[i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<size_t>(row) * heads + y) * kDim + lane * 4) =
+            make_uint2(pack(qd[0], qd[1]), pack(qd[2], qd[3]));
         float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
                                     bf(rel_scale[y * kRel + lane])
                               : 0.0f;
@@ -75,8 +84,11 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
     }
     const bool key = y < heads + kv_heads;
     const int h = key ? y - heads : y - heads - kv_heads;
-    const uint16_t* src = (key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
-    for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]);
+    const uint2 kv = __ldg(reinterpret_cast<const uint2*>((key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim + lane * 4));
+    x[0] = bf(static_cast<uint16_t>(kv.x & 0xffffu));
+    x[1] = bf(static_cast<uint16_t>(kv.x >> 16));
+    x[2] = bf(static_cast<uint16_t>(kv.y & 0xffffu));
+    x[3] = bf(static_cast<uint16_t>(kv.y >> 16));
     if (key) {
         clip(x, qk_clip);
     } else {
@@ -84,8 +96,12 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
         for (int i = 0; i < 4; ++i) x[i] *= r;
     }
     const Seg s = segs[rseg[row]];
-    uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
-    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+    if constexpr (KV_I8) {
+        ink2kv8::storeHeadI8(key ? kc : vc, s.off, kv_heads, ring, h, pos % ring, x, lane);
+    } else {
+        uint16_t* dst = (key ? kc : vc) + s.off + (static_cast<size_t>(h) * ring + pos % ring) * kDim;
+        *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(pack(tobf(x[0]), tobf(x[1])), pack(tobf(x[2]), tobf(x[3])));
+    }
 }
 
 }  // namespace ink2
@@ -104,7 +120,11 @@ using ink2::Seg;
         ring, global, qk_clip, rel_clip, floor_pos, alpha, eps
 
 extern "C" __global__ void tf_ink2_prep(TF_INK2_PREP_ARGS) {
-    ink2::prepRow(TF_INK2_PREP_PASS);
+    ink2::prepRow<false>(TF_INK2_PREP_PASS);
+}
+
+extern "C" __global__ void tf_ink2_prep_i8(TF_INK2_PREP_ARGS) {
+    ink2::prepRow<true>(TF_INK2_PREP_PASS);
 }
 
 // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
@@ -118,6 +138,114 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
         float acc = 0.0f;
         for (int j = 0; j < kRel; ++j) acc += r[j] * bf(proj[j * kExtent + d]);
         tab[rh * kExtent + d] = tobf(acc);
+    }
+}
+
+// Decode vectorized rel_table: 1 CTA per (row, head), 128t x 8 cols (uint4 stores), zero __syncthreads, bit-exact.
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rel_table_vec(const uint16_t* __restrict__ rel,
+                                                                        const uint16_t* __restrict__ proj,
+                                                                        uint16_t* __restrict__ tab) {
+    using namespace ink2;
+    const size_t rh = blockIdx.x;
+    const int d0 = threadIdx.x * 8;
+    float r[kRel];
+    const uint4* rp = reinterpret_cast<const uint4*>(rel + rh * kRel);
+    const uint4 r0 = __ldg(rp), r1 = __ldg(rp + 1);
+    const uint32_t rw[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { r[2 * k] = bf(static_cast<uint16_t>(rw[k] & 0xffffu)); r[2 * k + 1] = bf(static_cast<uint16_t>(rw[k] >> 16)); }
+    float a[8] = {};
+#pragma unroll
+    for (int j = 0; j < kRel; ++j) {
+        const float rj = r[j];
+        const uint4 pv = __ldg(reinterpret_cast<const uint4*>(proj + static_cast<size_t>(j) * kExtent + d0));
+        const uint32_t pw[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            a[2 * k] += rj * bf(static_cast<uint16_t>(pw[k] & 0xffffu));
+            a[2 * k + 1] += rj * bf(static_cast<uint16_t>(pw[k] >> 16));
+        }
+    }
+    *reinterpret_cast<uint4*>(tab + rh * kExtent + d0) = make_uint4(
+        pack(tobf(a[0]), tobf(a[1])), pack(tobf(a[2]), tobf(a[3])),
+        pack(tobf(a[4]), tobf(a[5])), pack(tobf(a[6]), tobf(a[7])));
+}
+
+// Shared-proj vectorized rel_table: 32 (row, head) pairs share 16x256 proj tile; uint4 stores, exact tap order.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_shared(const uint16_t* __restrict__ rel,
+                                                                           const uint16_t* __restrict__ proj,
+                                                                           uint16_t* __restrict__ tab, int M) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t sp[kRel][256];
+    __shared__ float sr[32][kRel];
+    const int tid = threadIdx.x, m0 = static_cast<int>(blockIdx.x) * 32, d0 = static_cast<int>(blockIdx.y) * 256;
+    for (int e = tid; e < 512; e += 256) {
+        const int j = e >> 5, c = (e & 31) * 8;
+        *reinterpret_cast<uint4*>(&sp[j][c]) = __ldg(reinterpret_cast<const uint4*>(proj + static_cast<size_t>(j) * kExtent + d0 + c));
+    }
+    for (int e = tid; e < 32 * kRel; e += 256) {
+        const int r = e >> 4, j = e & 15;
+        sr[r][j] = (m0 + r < M) ? bf(__ldg(rel + static_cast<size_t>(m0 + r) * kRel + j)) : 0.0f;
+    }
+    __syncthreads();
+    const int dc = (tid & 31) * 8, r_init = tid >> 5;
+    for (int r = r_init; r < 32 && m0 + r < M; r += 8) {
+        float a[8] = {};
+#pragma unroll
+        for (int j = 0; j < kRel; ++j) {
+            const float rj = sr[r][j];
+            const uint4 p8 = *reinterpret_cast<const uint4*>(&sp[j][dc]);
+            const uint32_t pw[4] = {p8.x, p8.y, p8.z, p8.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                a[2 * k] += rj * bf(static_cast<uint16_t>(pw[k] & 0xffffu));
+                a[2 * k + 1] += rj * bf(static_cast<uint16_t>(pw[k] >> 16));
+            }
+        }
+        *reinterpret_cast<uint4*>(tab + static_cast<size_t>(m0 + r) * kExtent + d0 + dc) = make_uint4(
+            pack(tobf(a[0]), tobf(a[1])), pack(tobf(a[2]), tobf(a[3])),
+            pack(tobf(a[4]), tobf(a[5])), pack(tobf(a[6]), tobf(a[7])));
+    }
+}
+
+// Prefill rel_table: BF16 Tensor-Core GEMM [M, 16] @ [16, 1024] -> [M, 1024] BF16 (one K=16 mma step).
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rel_table_tc(const uint16_t* __restrict__ rel,
+                                                                       const uint16_t* __restrict__ proj,
+                                                                       uint16_t* __restrict__ tab, int M) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t sr[32][24];
+    __shared__ __align__(16) uint16_t sp[64][24];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wr = w >> 1, wc = w & 1;
+    const int m0 = static_cast<int>(blockIdx.x) * 32, d0 = static_cast<int>(blockIdx.y) * 64;
+    if (tid < 64) {
+        const int r = tid >> 1, c = (tid & 1) * 8;
+        *reinterpret_cast<uint4*>(&sr[r][c]) = (m0 + r < M)
+            ? *reinterpret_cast<const uint4*>(rel + static_cast<size_t>(m0 + r) * kRel + c) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    const int pj = tid >> 3, pc = (tid & 7) * 8;
+    const uint4 pv = *reinterpret_cast<const uint4*>(proj + static_cast<size_t>(pj) * kExtent + d0 + pc);
+    const uint16_t* pp = reinterpret_cast<const uint16_t*>(&pv);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sp[pc + k][pj] = pp[k];
+    __syncthreads();
+    const uint32_t a[4] = {
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g][2 * t]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g + 8][2 * t]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g][2 * t + 8]),
+        *reinterpret_cast<const uint32_t*>(&sr[wr * 16 + g + 8][2 * t + 8]),
+    };
+    float acc[4][4] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int nr = wc * 32 + j * 8 + g;
+        qmm_frag::mma(acc[j], a, *reinterpret_cast<const uint32_t*>(&sp[nr][2 * t]),
+                      *reinterpret_cast<const uint32_t*>(&sp[nr][2 * t + 8]));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = d0 + wc * 32 + j * 8 + 2 * t, r0 = m0 + wr * 16 + g, r1 = r0 + 8;
+        if (r0 < M) *reinterpret_cast<uint32_t*>(tab + static_cast<size_t>(r0) * kExtent + col) = pack(tobf(acc[j][0]), tobf(acc[j][1]));
+        if (r1 < M) *reinterpret_cast<uint32_t*>(tab + static_cast<size_t>(r1) * kExtent + col) = pack(tobf(acc[j][2]), tobf(acc[j][3]));
     }
 }
 
@@ -140,7 +268,7 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
 }
 
 // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
-template <bool FOLD>
+template <bool FOLD, bool KV_I8 = false>
 __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
                                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
                                          const Seg* __restrict__ segs, const int2* __restrict__ tiles,
@@ -210,9 +338,14 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
                 const int kp = kt + key;
                 uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
                 if (kp >= k_lo && kp <= k_hi) {
-                    const size_t at = head_base + (slot0 + key) * kDim + col;
-                    kv = *reinterpret_cast<const uint4*>(kc + at);
-                    vv = *reinterpret_cast<const uint4*>(vc + at);
+                    if constexpr (KV_I8) {
+                        kv = ink2kv8::loadDeq8(kc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
+                        vv = ink2kv8::loadDeq8(vc, s.off, kv_heads, ring, kvh, slot0 + key, col, true);
+                    } else {
+                        const size_t at = head_base + (slot0 + key) * kDim + col;
+                        kv = *reinterpret_cast<const uint4*>(kc + at);
+                        vv = *reinterpret_cast<const uint4*>(vc + at);
+                    }
                 }
                 *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
                 *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
@@ -333,8 +466,34 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
-                   0, ks, vs);
+    attnTile<true, false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
+                          scale, 0, ks, vs);
+}
+
+// Per-head symmetric INT8 global KV variants of tf_ink2_attn and tf_ink2_attn_fold.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_attn_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+                    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+                    float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                    int window, int chunk, int c0, int chunks, float scale, int split) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+                          chunks, scale, split, ks, vs);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_attn_fold_i8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                         const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                         const Seg* __restrict__ segs, const int2* __restrict__ tiles, float* __restrict__ part_o,
+                         float2* __restrict__ part_ml, int heads, int kv_heads, int ring, int chunk, int c0,
+                         int chunks, float scale) {
+    using namespace ink2;
+    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+    attnTile<true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks,
+                         scale, 0, ks, vs);
 }
 
 // Per (row, head): its chunks folded in order (subs > 1: each from its sub-chunks first), the sink, then the gate.
@@ -381,3 +540,10 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
     const float gv = bf(gate[rh * kDim + d]);
     out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
 }
+
+#include "attn_decode.cuh"
+#include "attn_splitk.cuh"
+#include "attn_decode_p5.cuh"
+#define INK2_W3_SELECT
+#define INK2_W3_ATTN
+#include "router_w3.cuh"

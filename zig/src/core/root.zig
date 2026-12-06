@@ -6,6 +6,7 @@ pub const chunked_write = @import("chunked_write.zig");
 pub const weight_only = @import("weight_only.zig");
 pub const profile = @import("profile");
 pub const safetensors = @import("safetensors.zig");
+pub const fitq = @import("fitq.zig");
 pub const gguf = @import("gguf.zig");
 pub const npy = @import("npy.zig");
 pub const exl3_format = @import("exl3_format.zig");
@@ -99,6 +100,8 @@ test {
     _ = checkpoint_weights;
     _ = audio;
     _ = safetensors;
+    _ = fitq;
+    _ = @import("checkpoint_fitq_test.zig");
     _ = gguf;
     _ = affine4_host;
     _ = rope_yarn;

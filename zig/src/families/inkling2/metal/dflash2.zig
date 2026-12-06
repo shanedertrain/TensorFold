@@ -4,9 +4,13 @@ const mtl = @import("metal");
 const lanes = @import("lanes");
 const sys = @import("sys");
 const ck = @import("../../../core/checkpoint_metal.zig");
-const Model = @import("model.zig").Model;
+const model_file = @import("model.zig");
+const Model = model_file.Model;
+const fitq_w = @import("fitq_weights.zig");
+const glue = @import("glue.zig");
 const fwd = @import("forward.zig");
 const w = @import("dflash2_weights.zig");
+const dfq = @import("dflash2_fitq.zig");
 const k = @import("dflash2_kernels.zig");
 const state = @import("dflash2_state.zig");
 const st = @import("state.zig");
@@ -70,8 +74,9 @@ pub const Drafter = struct {
         d.scratch = try state.Scratch.init(device);
         errdefer d.scratch.deinit();
         try d.warm();
-        std.log.info("inkling2_loop DFlash2: loaded {s} (block={d}, top_k={d}, block_ms={d:.2})", .{
-            drafter_dir, d.loaded.config.block, d.loaded.config.top_k, d.step_ms * 7.0,
+        const lin_kind = if (d.loaded.fitq) |fq| fq.code_name else "bf16";
+        std.log.info("inkling2_loop DFlash2: loaded {s} (lin={s}, block={d}, top_k={d}, block_ms={d:.2})", .{
+            drafter_dir, lin_kind, d.loaded.config.block, d.loaded.config.top_k, d.step_ms * 7.0,
         });
         return d;
     }
@@ -143,6 +148,14 @@ pub const Drafter = struct {
         return .{ .fixed_block = true, .depth = w.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .stream_bytes = @intCast(streamBytes()) };
     }
 
+    fn runLin(d: *const Drafter, e: mtl.ComputeEncoder, bf16: ck.Tensor, fq_dense: ?fitq_w.Dense, input: Ref, out: Ref, rows: usize) void {
+        if (d.loaded.fitq) |fq| {
+            dfq.dense(fq, e, fq_dense.?, input, out, rows);
+        } else {
+            fwd.dense(d.target, e, bf16, input, out, rows);
+        }
+    }
+
     pub fn settle(d: *Drafter) !void {
         const cb = d.pending orelse return;
         d.pending = null;
@@ -179,11 +192,13 @@ pub const Drafter = struct {
     pub fn absorbRows(d: *Drafter, e: mtl.ComputeEncoder, lane: *const state.Lane, taps: Ref, start: u64, rows: usize) void {
         const c = &d.loaded.config;
         const s = &d.scratch;
-        fwd.dense(d.target, e, d.loaded.weights.fc, taps, at(s.fcx, 0), rows);
+        if (d.loaded.fitq) |fq| fq.useBuffers(e);
+        const fw = d.loaded.fitq_weights;
+        d.runLin(e, d.loaded.weights.fc, if (fw) |x| x.fc else null, taps, at(s.fcx, 0), rows);
         k.norm16(&d.pipelines, e, at(s.fcx, 0), r(d.loaded.weights.hidden_norm), at(s.hctx, 0), .{ .rows = @intCast(rows), .width = c.hidden, .eps = c.eps, .add = 0 });
         for (d.loaded.weights.layers, 0..) |layer, i| {
-            fwd.dense(d.target, e, layer.k_proj, at(s.hctx, 0), at(s.ck, 0), rows);
-            fwd.dense(d.target, e, layer.v_proj, at(s.hctx, 0), at(s.cv, 0), rows);
+            d.runLin(e, layer.k_proj, if (fw) |x| x.layers[i].k_proj else null, at(s.hctx, 0), at(s.ck, 0), rows);
+            d.runLin(e, layer.v_proj, if (fw) |x| x.layers[i].v_proj else null, at(s.hctx, 0), at(s.cv, 0), rows);
             k.ctxKv(&d.pipelines, e, at(s.ck, 0), at(s.cv, 0), r(layer.k_norm), at(lane.k[i], 0), at(lane.v[i], 0), .{
                 .rows = @intCast(rows),
                 .pos0 = @intCast(start),
@@ -246,22 +261,43 @@ pub const Drafter = struct {
     }
 
     pub fn encodeBlock(d: *Drafter, e: mtl.ComputeEncoder, lane: *const state.Lane, pending: u32, anchor: u64) void {
+        d.encodeBlockDepth(e, lane, pending, anchor, w.block_size - 1);
+    }
+
+    pub fn encodeBlockDepth(d: *Drafter, e: mtl.ComputeEncoder, lane: *const state.Lane, pending: u32, anchor: u64, depth_in: usize) void {
         const c = &d.loaded.config;
         const s = &d.scratch;
-        const n = w.block_size;
+        const draft_rows: u32 = @intCast(@min(@max(depth_in, 1), w.block_size - 1));
+        const n: u32 = draft_rows + 1;
         const ids = s.ids.slice(u32, n);
         ids[0] = pending;
         for (1..n) |j| ids[j] = c.mask;
         s.seq.slice(u32, n)[0] = pending;
-        k.embed(&d.pipelines, e, at(s.ids, 0), r(d.target.weights.embed), r(d.target.weights.embed_norm), at(s.resid, 0), .{
+        const embed_args: k.EmbedArgs = .{
             .rows = n,
             .width = c.hidden,
             .use_norm = @intFromBool(d.use_embed_norm),
             .eps = c.eps,
-        });
+        };
+        if (d.target.fitq) |fq| fq.useArenas(e);
+        if (d.loaded.fitq) |fq| fq.useBuffers(e);
+        if (d.target.fitq != null and d.target.fitq.?.embed_u8 != null) {
+            const fq = d.target.fitq.?;
+            const u8v = fq.embed_u8.?;
+            const scv = fq.embed_scale.?;
+            glue.fitqEmbedNorm(&d.target.glue, e, at(s.ids, 0), at(u8v.buffer, u8v.offset), at(scv.buffer, scv.offset), r(d.target.weights.embed_norm), at(s.x, 0), n);
+            const WidenArgs = extern struct { count: u32, boundary: u32 = 0 };
+            e.setPipeline(d.target.runtime[@backingInt(model_file.RuntimeOp.widen)]);
+            e.setBuffer(s.x, 0, 0);
+            e.setBuffer(s.resid, 0, 1);
+            e.setValue(WidenArgs{ .count = @intCast(@as(usize, n) * w.hidden) }, 2);
+            e.dispatchThreads(mtl.Size.of(@as(usize, n) * w.hidden, 1, 1), mtl.Size.of(256, 1, 1));
+        } else {
+            k.embed(&d.pipelines, e, at(s.ids, 0), r(d.target.weights.embed), r(d.target.weights.embed_norm), at(s.resid, 0), embed_args);
+        }
         const lo = @max(lane.from, (anchor + 1) -| c.window);
         const retained: u32 = @intCast(anchor - lo);
-        const keys: u32 = retained + @as(u32, n);
+        const keys: u32 = retained + n;
         const chunks: u32 = (keys + 127) / 128;
         const attend_args: k.AttendArgs = .{
             .rows = n,
@@ -275,31 +311,36 @@ pub const Drafter = struct {
             .chunks = chunks,
             .scale = 1.0 / @sqrt(128.0),
         };
+        const fw = d.loaded.fitq_weights;
         for (d.loaded.weights.layers, 0..) |layer, i| {
             k.norm(&d.pipelines, e, at(s.resid, 0), at(s.yc, 0), r(layer.in_norm), at(s.x, 0), .{ .rows = n, .width = c.hidden, .eps = c.eps, .add = @intFromBool(i > 0) });
-            fwd.dense(d.target, e, layer.attn_conv.proj, at(s.x, 0), at(s.dyn, 0), n);
+            d.runLin(e, layer.attn_conv.proj, if (fw) |x| x.layers[i].attn_conv_proj else null, at(s.x, 0), at(s.dyn, 0), n);
             k.conv(&d.pipelines, e, at(s.x, 0), at(s.dyn, 0), r(layer.attn_conv.base), at(s.xc, 0), .{ .rows = n, .width = c.hidden, .block = n, .groups = w.conv_groups, .side = 0 });
-            fwd.dense(d.target, e, layer.q_proj, at(s.xc, 0), at(s.q_raw, 0), n);
-            fwd.dense(d.target, e, layer.k_proj, at(s.xc, 0), at(s.k_raw, 0), n);
-            fwd.dense(d.target, e, layer.v_proj, at(s.xc, 0), at(s.v_raw, 0), n);
+            d.runLin(e, layer.q_proj, if (fw) |x| x.layers[i].q_proj else null, at(s.xc, 0), at(s.q_raw, 0), n);
+            d.runLin(e, layer.k_proj, if (fw) |x| x.layers[i].k_proj else null, at(s.xc, 0), at(s.k_raw, 0), n);
+            d.runLin(e, layer.v_proj, if (fw) |x| x.layers[i].v_proj else null, at(s.xc, 0), at(s.v_raw, 0), n);
             k.blockQkv(&d.pipelines, e, at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), r(layer.q_norm), r(layer.k_norm), at(s.q, 0), at(s.kb, 0), at(s.vb, 0), .{ .rows = n, .block = n, .pos0 = @intCast(anchor), .eps = c.eps, .theta = c.theta });
             k.attend(&d.pipelines, e, at(s.q, 0), at(s.kb, 0), at(s.vb, 0), at(lane.k[i], 0), at(lane.v[i], 0), at(s.part, 0), at(s.attn, 0), attend_args);
-            fwd.dense(d.target, e, layer.o_proj, at(s.attn, 0), at(s.y, 0), n);
+            d.runLin(e, layer.o_proj, if (fw) |x| x.layers[i].o_proj else null, at(s.attn, 0), at(s.y, 0), n);
             k.conv(&d.pipelines, e, at(s.y, 0), at(s.dyn, 0), r(layer.attn_conv.base), at(s.yc, 0), .{ .rows = n, .width = c.hidden, .block = n, .groups = w.conv_groups, .side = 1 });
             k.norm(&d.pipelines, e, at(s.resid, 0), at(s.yc, 0), r(layer.post_norm), at(s.x, 0), .{ .rows = n, .width = c.hidden, .eps = c.eps, .add = 1 });
-            fwd.dense(d.target, e, layer.mlp_conv.proj, at(s.x, 0), at(s.dyn, 0), n);
+            d.runLin(e, layer.mlp_conv.proj, if (fw) |x| x.layers[i].mlp_conv_proj else null, at(s.x, 0), at(s.dyn, 0), n);
             k.conv(&d.pipelines, e, at(s.x, 0), at(s.dyn, 0), r(layer.mlp_conv.base), at(s.xc, 0), .{ .rows = n, .width = c.hidden, .block = n, .groups = w.conv_groups, .side = 0 });
-            fwd.dense(d.target, e, layer.gate_proj, at(s.xc, 0), at(s.gate, 0), n);
-            fwd.dense(d.target, e, layer.up_proj, at(s.xc, 0), at(s.up, 0), n);
-            k.siluMul(&d.pipelines, e, at(s.gate, 0), at(s.up, 0), at(s.act, 0), n * w.intermediate);
-            fwd.dense(d.target, e, layer.down_proj, at(s.act, 0), at(s.y, 0), n);
+            d.runLin(e, layer.gate_proj, if (fw) |x| x.layers[i].gate_proj else null, at(s.xc, 0), at(s.gate, 0), n);
+            d.runLin(e, layer.up_proj, if (fw) |x| x.layers[i].up_proj else null, at(s.xc, 0), at(s.up, 0), n);
+            k.siluMul(&d.pipelines, e, at(s.gate, 0), at(s.up, 0), at(s.act, 0), n * @as(u32, w.intermediate));
+            d.runLin(e, layer.down_proj, if (fw) |x| x.layers[i].down_proj else null, at(s.act, 0), at(s.y, 0), n);
             k.conv(&d.pipelines, e, at(s.y, 0), at(s.dyn, 0), r(layer.mlp_conv.base), at(s.yc, 0), .{ .rows = n, .width = c.hidden, .block = n, .groups = w.conv_groups, .side = 1 });
         }
         k.norm(&d.pipelines, e, at(s.resid, 0), at(s.yc, 0), r(d.loaded.weights.norm), at(s.x, 0), .{ .rows = n, .width = c.hidden, .eps = c.eps, .add = 1 });
-        const draft_rows = n - 1;
         const x_draft = at(s.x, w.hidden * 2);
-        fwd.dense(d.target, e, d.target.weights.unembed, x_draft, at(s.logits, 0), draft_rows);
-        fwd.dense(d.target, e, d.loaded.weights.hidden_proj, x_draft, at(s.hid, 0), draft_rows);
+        if (d.target.fitq != null and d.target.fitq.?.unembed != null) {
+            const fq = d.target.fitq.?;
+            fitq_w.dense(fq, e, fq.unembed.?, x_draft, at(s.logits, 0), draft_rows);
+        } else {
+            fwd.dense(d.target, e, d.target.weights.unembed, x_draft, at(s.logits, 0), draft_rows);
+        }
+        d.runLin(e, d.loaded.weights.hidden_proj, if (fw) |x| x.hidden_proj else null, x_draft, at(s.hid, 0), draft_rows);
         k.topk16(&d.pipelines, e, at(s.logits, 0), at(s.tval, 0), at(s.tid, 0), .{ .rows = draft_rows, .vocab = w.valid_vocab, .k = c.top_k, .stride = w.padded_vocab });
         k.walk(&d.pipelines, e, at(s.tval, 0), at(s.tid, 0), at(s.hid, 0), r(d.loaded.weights.pred_cb), r(d.loaded.weights.succ_cb), at(s.seq, 0), .{ .slots = draft_rows, .rank = c.rank, .top = c.top_k, .vocab = w.valid_vocab, .softcap = c.softcap });
     }
@@ -317,7 +358,7 @@ pub const Drafter = struct {
             defer pool.pop();
             const cb = d.target.queue.commandBuffer();
             const e = cb.compute(.serial);
-            d.encodeBlock(e, lane, item.pending, anchor);
+            d.encodeBlockDepth(e, lane, item.pending, anchor, depth);
             e.end();
             cb.commit();
             try failed(cb, "hold");

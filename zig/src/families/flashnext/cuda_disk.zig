@@ -5,7 +5,6 @@ const api = @import("engine_api");
 const lanes = @import("lanes");
 const snap = @import("cuda_snap.zig");
 const rows = api.prompt_cache.rows;
-const sh = snap.shape;
 const Allocator = std.mem.Allocator;
 
 const words = 32; // the n-gram history, the position, whether the MTP head's rows follow
@@ -18,6 +17,7 @@ pub fn partsOf(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: All
 
 /// DeltaNet tails and states, each attention piece by layer, the tail, the head's.
 fn body(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+    const sh = snap.shape();
     try out.append(a, .{ .bytes = sh.linear * sh.conv });
     try out.append(a, .{ .bytes = sh.linear * sh.state });
     try attention(at, sh.attn, out, a);
@@ -27,6 +27,7 @@ fn body(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator)
 
 /// As cuda_snap.zig's move lays them: every layer's keys, then values, indexer keys, and pooled rows of `ratio`.
 fn attention(at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+    const sh = snap.shape();
     for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.kv_row, .row = sh.kv_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.index_row, .row = sh.index_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
@@ -51,6 +52,13 @@ pub fn View(comptime F: type) type {
 
         pub fn buffers(st: *const State) [2]?cuda.DeviceBuffer {
             return .{ st.buf, null };
+        }
+
+        /// A host-placed state's bytes (snap_place), which the image copies as plain memory; null: on the device. A
+        pub fn hostBytes(st: *const State) ?[]u8 {
+            const h = st.host orelse return null;
+            st.settled() catch {};
+            return h.bytes[0..snap.used(st)];
         }
 
         pub fn drafts(c: *const Target) bool {
@@ -84,12 +92,14 @@ pub fn View(comptime F: type) type {
             F.snap_drop(c, st);
         }
 
-        /// A device buffer for `at` tokens with the head's rows if this server drafts, filled by `scatter`.
+        /// A buffer for `at` tokens (plus the head's rows if drafting), in pinned host memory if the cache is there.
         pub fn blank(c: *Target, at: u32) !*State {
             const head = c.head != null;
             const st = try c.gpa.create(snap.Snap);
             errdefer c.gpa.destroy(st);
-            st.* = .{ .buf = try cuda.DeviceBuffer.alloc(c.engine.driver, snap.bytes(at, head, .full)), .at = at, .history = .{ 0, 0 }, .head = head };
+            const n = snap.bytes(at, head, .full);
+            st.* = .{ .buf = .{ .d = c.engine.driver, .ptr = 0, .len = 0 }, .at = at, .history = .{ 0, 0 }, .head = head };
+            if (c.snap_host) st.host = try cuda.HostBuffer.alloc(c.engine.driver, n) else st.buf = try cuda.DeviceBuffer.alloc(c.engine.driver, n);
             return st;
         }
 
@@ -98,9 +108,9 @@ pub fn View(comptime F: type) type {
             return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full);
         }
 
-        /// What else the states depend on: whether the MTP head's rows are part of them.
+        /// What else the states depend on: 1 when the MTP head's rows are in them, plus 2 under --kv-cache fp8.
         pub fn facts(c: *const Target) [1]u64 {
-            return .{@intFromBool(c.head != null)};
+            return .{@intFromBool(c.head != null) | @as(u64, @intFromBool(@import("cuda_prompt.zig").kv8)) << 1};
         }
 
         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).

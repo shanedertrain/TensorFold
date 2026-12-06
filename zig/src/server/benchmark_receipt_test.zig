@@ -384,6 +384,8 @@ test "the receipt names the cache format a managed run used and leaves an attach
     try std.testing.expect(std.mem.startsWith(u8, why, "settings.kv_cache"));
     try set(a, managed, &.{ "settings", "kv_cache" }, "\"fp8\"");
     try std.testing.expect(check.receipt(managed, .save, now_ms, &why));
+    try set(a, managed, &.{ "settings", "kv_cache" }, "\"int8\"");
+    try std.testing.expect(check.receipt(managed, .save, now_ms, &why));
     try set(a, managed, &.{ "settings", "kv_cache" }, "\"fp4\"");
     try std.testing.expect(!check.receipt(managed, .save, now_ms, &why));
     try std.testing.expect(std.mem.startsWith(u8, why, "settings.kv_cache"));

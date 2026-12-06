@@ -4,9 +4,7 @@ const api = @import("engine_api");
 const kv_pool = @import("core").kv_pool;
 const budget = @import("cuda_memory.zig");
 const Allocator = std.mem.Allocator;
-
 pub const Plan = kv_pool.Plan;
-
 /// A family whose other streams take pages (Nemotron's) names their layout; any other allocates a window each (null).
 pub fn layout(loaded: anytype) ?kv_pool.Layout {
     return if (comptime @hasField(@TypeOf(loaded), "layout")) loaded.layout else null;
@@ -133,12 +131,13 @@ pub fn startupRoom(comptime F: type, a: Allocator, loaded: anytype, o: api.Open,
     return try memory.room(F, loaded.ctx, left - staging);
 }
 
-/// Whether prompt states go to host memory: a host-only family's always, a placing one's when the cache won't fit.
+/// Whether prompt states go to host memory (host-only family, or the cache won't fit; ranked families: rankRoom).
 pub fn placeHost(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, available: u64, window: u64, stream_bytes: u64, problem: *[]const u8) !?bool {
     if (!host(F, loaded)) return false;
     if (comptime !@hasDecl(F, "snap_place")) return true;
-    if (comptime @hasDecl(F, "rankRoom")) @compileError("a second startupRoom would agree the room across ranks twice");
-    const room = try startupRoom(F, a, loaded, o, available, 0, problem) orelse return null;
+    // the two-card split: the card keeps streams (the owner's rule: what the model leaves is KV), the host the states
+    if (comptime @hasField(@TypeOf(loaded), "snaps_host_first")) if (loaded.snaps_host_first) return true;
+    const room = if (comptime @hasDecl(F, "rankRoom")) available -| @import("cuda_family_memory.zig").learnBytes(loaded) else try startupRoom(F, a, loaded, o, available, 0, problem) orelse return null;
     return !fits(F, loaded, o, room, window, stream_bytes);
 }
 
@@ -158,7 +157,7 @@ fn fits(comptime F: type, loaded: anytype, o: api.Open, room: u64, window: u64, 
     const rows = budget.windowRows(F);
     if (layout(loaded)) |l| return kv_pool.holds(l, .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = named(o), .window = window + rows, .engine_paged = enginePaged(loaded), .asked = o.prompt_cache_gib != null });
     const n = budget.admit(room, stream_bytes, loaded.free_streams, o.lanes, o.lanes_fixed) catch return false;
-    return room -| stream_bytes * (n -| loaded.free_streams) >= want;
+    return room -| stream_bytes * (n -| loaded.free_streams) >= if (comptime @hasDecl(F, "snap_window_bytes")) (if (o.prompt_cache_gib == null) F.snap_window_bytes(loaded.target, window) *| n else want) else want;
 }
 
 /// Plan streams first, then half their remaining room with a 16 GiB floor, unless the cache was explicit.
@@ -235,12 +234,12 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: 
     return .{ .snaps = s.snaps, .copied = s.copied, .snap_bytes = b };
 }
 
-/// The store keeps a state a slot, the slots made now in one device buffer; a family without them, its own budget.
+/// The store keeps a state a slot, the slots made now in one device buffer; a family without them, its own budget
 pub fn store(comptime F: type, s: *api.prompt_cache.Store, loaded: anytype, k: Kept) !void {
     s.over = @import("cuda_prompt_pages.zig").hint(F, loaded); // a state past the budget: the setting keeping it
     s.keep_others = api.prompt_cache.others.fromEnv(); // =1: a new state evicts only its own conversation's states
-    if (comptime !@hasDecl(F, "snap_slots")) return;
     if (comptime @hasDecl(F, "snap_place")) F.snap_place(loaded.target, k.host);
+    if (comptime !@hasDecl(F, "snap_slots")) return;
     s.most = if (k.host) k.most else k.snaps;
     _ = try F.snap_slots(loaded.target, k.snaps);
 }
@@ -480,6 +479,7 @@ test {
     _ = @import("cuda_cache_capacity_test.zig");
     _ = @import("cuda_streams.zig");
     _ = @import("cuda_keep_others_test.zig");
+    _ = @import("cuda_kv_pool_window_test.zig");
 }
 
 test "KV admission: a refusal prices the running states beside the fixed part and KV page" {

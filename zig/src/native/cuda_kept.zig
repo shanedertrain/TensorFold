@@ -67,6 +67,11 @@ pub fn Kept(comptime V: type) type {
             try V.parts(of(ptr), at, out, a);
         }
 
+        /// A host-placed state's bytes (V.hostBytes), copied as plain memory; null: its device buffers.
+        fn hostOf(st: *const State) ?[]u8 {
+            return if (@hasDecl(V, "hostBytes")) V.hostBytes(st) else null;
+        }
+
         /// Image ranges between `host` and the state's buffers; `host` is the store's: every copy lands before return.
         fn copy(t: *Target, st: *State, ranges: Ranges, host: []u8, out: bool) !void {
             const d = driver(t);
@@ -75,7 +80,8 @@ pub fn Kept(comptime V: type) type {
             errdefer cuda.completion.drain(d, s, "a failed kept-state copy did not drain");
             const bufs = V.buffers(st);
             const first: usize = if (bufs[0]) |b| b.len else 0;
-            const held = first + if (bufs[1]) |b| b.len else 0;
+            const on_host = hostOf(st);
+            const held = if (on_host) |hb| hb.len else first + if (bufs[1]) |b| b.len else 0;
             var w = wordsOf(st);
             var o: usize = 0;
             for (ranges) |g| {
@@ -89,6 +95,12 @@ pub fn Kept(comptime V: type) type {
                     o += n;
                     off += n;
                     len -= n;
+                }
+                if (on_host) |hb| {
+                    const at = hb[off - words ..][0..len];
+                    if (out) @memcpy(host[o..][0..len], at) else @memcpy(at, host[o..][0..len]);
+                    o += len;
+                    continue;
                 }
                 while (len > 0) {
                     const in = off - words;
@@ -171,7 +183,7 @@ pub fn Kept(comptime V: type) type {
             const st = hook.saved orelse return hook.failed orelse error.ProbeUnmarked;
             if (!probed(t, st)) return error.ProbeUnmarked;
             const bufs = V.buffers(st);
-            const held = (if (bufs[0]) |b| b.len else 0) + (if (bufs[1]) |b| b.len else 0);
+            const held = if (hostOf(st)) |hb| hb.len else (if (bufs[0]) |b| b.len else 0) + (if (bufs[1]) |b| b.len else 0);
             const bytes = try a.alloc(u8, words + held);
             defer a.free(bytes);
             try copy(t, st, &.{.{ .off = 0, .len = bytes.len }}, bytes, true);

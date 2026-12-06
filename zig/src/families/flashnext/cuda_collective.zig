@@ -11,6 +11,7 @@ const Advanced = struct {
     ncclReduceScatter: @FieldType(nccl.Api, "ncclAllReduce"),
 };
 
+/// NCCL calls poll the host for progress (`wait`): never graph nodes, so passes with them run eagerly (Engine.capturabl
 pub const Collective = struct {
     lib: nccl.Library,
     api: Advanced,

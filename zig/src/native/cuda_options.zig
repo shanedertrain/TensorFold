@@ -8,6 +8,7 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (@hasField(F.Options, "mtp_confidence")) opts.mtp_confidence = o.mtp_confidence;
     if (@hasField(F.Options, "mtp_drafts") and o.mtp_drafts == 0) opts.drafts = false;
     if (@hasField(F.Options, "lanes")) opts.lanes = o.lanes;
+    if (@hasField(F.Options, "requested_lanes")) opts.requested_lanes = o.lanes;
     if (@hasField(F.Options, "lanes_fixed")) opts.lanes_fixed = o.lanes_fixed;
     if (@hasField(F.Options, "one_stream")) opts.one_stream = o.lanes == 1;
     if (@hasField(F.Options, "rank")) {
@@ -54,6 +55,7 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;
     if (@hasField(F.Options, "kv8")) opts.kv8 = o.kv8;
+    if (@hasField(F.Options, "kv_int8")) opts.kv_int8 = o.kv_int8;
     if (@hasField(F.Options, "prompt_int8")) opts.prompt_int8 = o.prompt_int8;
     if (@hasField(F.Options, "loops")) opts.loops = o.loops;
     if (@hasField(F.Options, "learn_conversations")) opts.learn_conversations = o.learn_conversations;
@@ -82,14 +84,21 @@ test "native family options forward lane counts and fixedness only when declared
     const Fixed = struct {
         pub const Options = struct { lanes: u32 = 1, lanes_fixed: bool = false };
     };
+    const Requested = struct {
+        pub const Options = struct { requested_lanes: u32 = 1 };
+    };
     var why: []const u8 = "";
     var counted: Counted.Options = .{};
     var fixed: Fixed.Options = .{};
+    var requested: Requested.Options = .{};
     const request: api.Open = .{ .dir = "", .model_type = "kolibri1", .lanes = 7, .lanes_fixed = true };
     try std.testing.expect(set(Counted, request, &counted, &why));
     try std.testing.expect(set(Fixed, request, &fixed, &why));
+    try std.testing.expect(set(Requested, request, &requested, &why));
     try std.testing.expectEqual(@as(u32, 7), counted.lanes);
     try std.testing.expectEqual(@as(u32, 7), fixed.lanes);
+    try std.testing.expectEqual(@as(u32, 7), requested.requested_lanes);
+    try std.testing.expect(!@hasField(Requested.Options, "lanes"));
     try std.testing.expect(fixed.lanes_fixed);
 }
 

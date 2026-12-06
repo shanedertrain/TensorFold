@@ -176,7 +176,8 @@ test "prepare_features requires exactly Mini's checkpoint tap list" {
     c.mtp.?.taps[1] = 22;
     try std.testing.expectError(error.UnsupportedInkling2Taps, backend.validateTaps(&c, &.{ 5, 23, 41, 48 }));
     c.mtp = null;
-    try std.testing.expectError(error.UnsupportedInkling2Taps, backend.validateTaps(&c, &.{ 5, 23, 41, 48 }));
+    try backend.validateTaps(&c, &.{ 5, 23, 41, 48 });
+    try std.testing.expectError(error.UnsupportedInkling2Taps, backend.validateTaps(&c, &.{ 5, 23, 41 }));
 }
 
 /// Every head's first `rows` rows of every slot's keys and values, then the convolution states, to or from `flat`.

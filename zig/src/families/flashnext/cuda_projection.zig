@@ -1,7 +1,24 @@
-//! Owned affine or native lane projections; packed device views borrow these exact buffers.
+//! Owned affine, native lane or FITQ projections; packed device views borrow these exact buffers.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
+const fm = @import("cuda_fitq_matrix.zig");
+
+/// FITQ members reading one input, each writing its columns of the projection's rows (stitched order).
+pub const Fitq = struct {
+    pub const most = 4;
+    ms: [most]fm.Fq = undefined,
+    /// Each member's first output column.
+    col: [most]u32 = undefined,
+    count: u8 = 0,
+    /// Exact BF16 rows after the members' (in_proj_b|a, block_inject): native lane rows from column tail_col on.
+    tail: ?cuda.qmmf.Weight = null,
+    tail_col: u32 = 0,
+
+    pub fn first(f: Fitq) u64 {
+        return f.ms[0].m.w;
+    }
+};
 
 pub const Projection = struct {
     w: cuda.DeviceBuffer,
@@ -10,6 +27,8 @@ pub const Projection = struct {
     n: usize,
     k: usize,
     native: ?cuda.qmmf.Weight = null,
+    /// The FITQ arm: its matrices live in the engine's fm.Uploads; w holds the exact tail's BF16 tiles, if any.
+    fitq: ?Fitq = null,
 
     pub fn free(self: *Projection) void {
         self.w.free();

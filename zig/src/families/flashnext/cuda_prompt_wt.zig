@@ -56,50 +56,6 @@ pub const down_symbol: [:0]const u8 = "_ZN10tf_experts13expert_kernelILi32ELi1EL
 
 const Tensor = core.safetensors.Tensor;
 
-const Held = struct { rel: []u8, file: Shard };
-
-/// MADV_WILLNEED over `bytes` one 128 KiB readahead window a call: one call over a whole tensor reads its first window.
-fn prefetch(bytes: []const u8) void {
-    if (@import("builtin").os.tag != .linux or bytes.len == 0) return;
-    const page = std.heap.pageSize();
-    const step = 128 << 10;
-    const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
-    const hi = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
-    var at = lo;
-    while (at < hi) : (at += step) _ = std.os.linux.madvise(@ptrFromInt(at), @min(step, hi - at), std.os.linux.MADV.WILLNEED);
-}
-
-/// One mapped shard: core.safetensors.File.
-const Shard = struct {
-    f: core.safetensors.File,
-    io: std.Io,
-
-    fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Shard {
-        return .{ .f = try core.safetensors.File.open(gpa, io, path), .io = io };
-    }
-
-    fn close(self: *Shard) void {
-        self.drop(std.heap.page_allocator);
-        self.f.close(self.io);
-    }
-
-    /// The shard's pages out of the page cache, except the n-gram table's: a shard may mix both (embed, HC, MTP).
-    fn drop(self: *const Shard, scratch: std.mem.Allocator) void {
-        var keep: std.ArrayList([]const u8) = .empty;
-        defer keep.deinit(scratch);
-        for (self.f.names.keys()) |name| if (runtimePage(name)) keep.append(scratch, self.f.get(name).?.bytes) catch return;
-        self.f.releaseExcept(keep.items, scratch);
-    }
-
-    fn get(self: *const Shard, name: []const u8) ?Tensor {
-        return self.f.get(name);
-    }
-};
-
-fn runtimePage(name: []const u8) bool {
-    return std.mem.indexOf(u8, name, ".ple_embedding.ngram_embedding.") != null;
-}
-
 /// The final load-only sweep over the index's shards excludes the n-gram table's live mappings.
 pub fn dropPageCache(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, keep: anytype) void {
     const paths = core.checkpoint.shardFiles(gpa, io, dir) catch return;
@@ -107,238 +63,7 @@ pub fn dropPageCache(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, keep: 
     core.checkpoint.cache.shards(io, paths, keep);
 }
 
-pub const Store = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    dir: []const u8,
-    parsed: std.json.Parsed(std.json.Value),
-    rel: []u8 = &.{},
-    file: ?Shard = null,
-    held: std.ArrayList(Held) = .empty, // as many shards as one layer's borrowed planes span (no fixed cap)
-    /// Pinned upload staging for this store's loaders, grown on demand; freed by dropStaging or deinit.
-    staging: ?cuda.HostBuffer = null,
-    /// Shards a load already opened, kept open until it ends (loaded or deinit): reopening one parses its header again.
-    released: std.ArrayList(Held) = .empty,
-    norm_offset: f32 = 0,
-
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Store {
-        const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-        defer gpa.free(index);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
-        defer gpa.free(text);
-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
-        errdefer parsed.deinit();
-        _ = try core.safetensors.index.weightMap(parsed.value);
-        return .{ .gpa = gpa, .io = io, .dir = dir, .parsed = parsed };
-    }
-
-    /// Infer one checkpoint-wide convention from every decoder HC norm, never from the final mixer's outlier.
-    pub fn detectNorms(self: *Store) !void {
-        var means: [layers_n]f64 = undefined;
-        var buf: [160]u8 = undefined;
-        for (0..layers_n) |i| {
-            const name = try std.fmt.bufPrint(&buf, "language_model.model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{i});
-            const values = try asF32(self.gpa, try self.tensor(name));
-            defer self.gpa.free(values);
-            if (values.len != wide) return error.UnexpectedTensor;
-            var sum: f64 = 0;
-            for (values) |v| {
-                if (!std.math.isFinite(v)) return error.InvalidNormConvention;
-                sum += v;
-            }
-            means[i] = sum / @as(f64, @floatFromInt(values.len));
-        }
-        self.norm_offset = try @import("cuda_norms.zig").offset(layers_n, means);
-    }
-
-    pub fn normScale(self: *const Store, gpa: std.mem.Allocator, t: Tensor) ![]f32 {
-        const values = try asF32(gpa, t);
-        errdefer gpa.free(values);
-        for (values) |*v| {
-            if (!std.math.isFinite(v.*)) return error.InvalidNormConvention;
-            v.* += self.norm_offset;
-        }
-        return values;
-    }
-
-    pub fn deinit(self: *Store) void {
-        self.dropStaging();
-        self.release();
-        self.held.deinit(self.gpa);
-        self.closeReleased();
-        self.released.deinit(self.gpa);
-        self.closeFile();
-        self.parsed.deinit();
-    }
-
-    /// `len` bytes of the store's pinned staging, grown (reallocated) when a larger request comes.
-    pub fn pinned(self: *Store, d: *const cuda.Driver, len: usize) ![]align(16) u8 {
-        if (self.staging) |p| if (p.d == d and p.bytes.len >= len) return p.bytes[0..len];
-        self.dropStaging();
-        self.staging = try cuda.HostBuffer.alloc(d, len);
-        return self.staging.?.bytes[0..len];
-    }
-
-    /// Frees the pinned staging, if any (a loader calls it once its layers are on the device).
-    pub fn dropStaging(self: *Store) void {
-        if (self.staging) |*p| p.free();
-        self.staging = null;
-    }
-
-    /// A finished load: the pinned staging freed, borrowed planes released, every open shard closed.
-    pub fn loaded(self: *Store) void {
-        self.dropStaging();
-        self.release();
-        self.closeReleased();
-        self.closeFile();
-    }
-
-    /// Borrowers expire here; their shards stay open, pages dropped, until the load ends (or close if not kept).
-    pub fn release(self: *Store) void {
-        for (self.held.items) |h| {
-            // the borrowers' pages leave this process (their bytes are copied), except the n-gram table's
-            h.file.drop(self.gpa);
-            self.released.append(self.gpa, h) catch {
-                var kept = h.file;
-                kept.close();
-                self.gpa.free(h.rel);
-            };
-        }
-        self.held.clearRetainingCapacity();
-    }
-
-    fn closeReleased(self: *Store) void {
-        for (self.released.items) |*h| {
-            h.file.close();
-            self.gpa.free(h.rel);
-        }
-        self.released.clearRetainingCapacity();
-    }
-
-    /// The held shards as core.direct_gather reads them: each one's path and mapping.
-    pub fn sources(self: *const Store, out: []core.direct_gather.Source) ![]core.direct_gather.Source {
-        if (self.held.items.len > out.len) return error.TooManySources;
-        for (self.held.items, out[0..self.held.items.len]) |h, *o| o.* = .{ .path = h.file.f.path, .memory = h.file.f.map.memory };
-        return out[0..self.held.items.len];
-    }
-
-    /// hold, the tensor's pages read ahead: only for a reader that copies all of it (the one-GPU threaded loader).
-    pub fn holdAhead(self: *Store, requested: []const u8) !Tensor {
-        const t = try self.hold(requested);
-        prefetch(t.bytes);
-        return t;
-    }
-
-    pub fn hold(self: *Store, requested: []const u8) !Tensor {
-        var mapped: [512]u8 = undefined;
-        const key = try self.resolveKey(requested, &mapped);
-        const file = try self.shard(key);
-        for (self.held.items) |*h| {
-            if (std.mem.eql(u8, h.rel, file)) return h.file.get(key) orelse return error.MissingTensor;
-        }
-        try self.held.ensureUnusedCapacity(self.gpa, 1);
-        for (self.released.items, 0..) |cached, i| {
-            if (std.mem.eql(u8, cached.rel, file)) {
-                self.held.appendAssumeCapacity(cached);
-                _ = self.released.swapRemove(i);
-                return self.held.items[self.held.items.len - 1].file.get(key) orelse return error.MissingTensor;
-            }
-        }
-        self.held.appendAssumeCapacity(try self.openShard(file));
-        return self.held.items[self.held.items.len - 1].file.get(key) orelse {
-            std.debug.print("absent {s}\n", .{key});
-            return error.MissingTensor;
-        };
-    }
-
-    pub fn closeFile(self: *Store) void {
-        if (self.file) |*f| f.close();
-        self.file = null;
-        if (self.rel.len != 0) self.gpa.free(self.rel);
-        self.rel = &.{};
-    }
-
-    pub fn resolveKey(self: *const Store, requested: []const u8, buf: []u8) ![]const u8 {
-        const wm = self.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
-        if (wm.object.contains(requested)) return requested;
-        const aliases = .{
-            .{ "language_model.model.", "model.language_model." },
-            .{ "language_model.lm_head.", "lm_head." },
-            .{ "language_model.mtp.", "mtp." },
-        };
-        inline for (aliases) |pair| {
-            if (std.mem.startsWith(u8, requested, pair[0])) {
-                const name = try std.fmt.bufPrint(buf, "{s}{s}", .{ pair[1], requested[pair[0].len..] });
-                if (wm.object.contains(name)) return name;
-            }
-        }
-        return error.MissingTensor;
-    }
-
-    fn shard(self: *Store, key: []const u8) ![]const u8 {
-        const wm = self.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
-        const v = wm.object.get(key) orelse {
-            std.debug.print("missing {s}\n", .{key});
-            return error.MissingTensor;
-        };
-        return v.string;
-    }
-
-    /// `file` (relative to the checkpoint) opened, its header parsed, with its own copy of the name.
-    fn openShard(self: *Store, file: []const u8) !Held {
-        const rel = try self.gpa.dupe(u8, file);
-        errdefer self.gpa.free(rel);
-        const path = try std.fs.path.join(self.gpa, &.{ self.dir, file });
-        defer self.gpa.free(path);
-        return .{ .rel = rel, .file = try Shard.load(self.gpa, self.io, path) };
-    }
-
-    /// Switches shards through `released`: the next one taken from there or opened, the current one parked there.
-    fn use(self: *Store, key: []const u8) !void {
-        const file = try self.shard(key);
-        if (self.file != null and std.mem.eql(u8, file, self.rel)) return;
-        try self.released.ensureUnusedCapacity(self.gpa, 1);
-        const next: Held = for (self.released.items, 0..) |cached, i| {
-            if (std.mem.eql(u8, cached.rel, file)) break self.released.swapRemove(i);
-        } else try self.openShard(file);
-        if (self.file) |*f| {
-            // its pages dropped as close drops them: the n-gram table's stay
-            f.drop(self.gpa);
-            self.released.appendAssumeCapacity(.{ .rel = self.rel, .file = f.* });
-        }
-        self.rel = next.rel;
-        self.file = next.file;
-    }
-
-    pub fn tensor(self: *Store, requested: []const u8) !Tensor {
-        var mapped: [512]u8 = undefined;
-        const key = try self.resolveKey(requested, &mapped);
-        try self.use(key);
-        return self.file.?.get(key) orelse {
-            std.debug.print("absent {s}\n", .{key});
-            return error.MissingTensor;
-        };
-    }
-
-    /// Check the exact or compatibility name without mapping its shard.
-    pub fn has(self: *const Store, requested: []const u8) bool {
-        var mapped: [512]u8 = undefined;
-        _ = self.resolveKey(requested, &mapped) catch return false;
-        return true;
-    }
-
-    /// Checkpoint-reader adapter: the borrowed tensor stays mapped until release().
-    pub fn get(self: *Store, key: []const u8) !Tensor {
-        return self.hold(key);
-    }
-
-    pub fn copyOf(self: *Store, key: []const u8) ![]u8 {
-        const t = try self.tensor(key);
-        const out = try self.gpa.alloc(u8, t.bytes.len);
-        @memcpy(out, t.bytes);
-        return out;
-    }
-};
+pub const Store = @import("cuda_store.zig").Store;
 
 pub const Face = struct {
     w: []const u8,
@@ -410,21 +135,22 @@ pub fn hostOnly(name: []const u8) bool {
 
 /// The checkpoint's tensor bytes the engine uploads, every shard the index names read for its header alone.
 pub fn deviceBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
+    if (try core.fitq.present(io, dir)) return @import("cuda_fitq_bytes.zig").deviceBytes(gpa, io, dir);
     var store = try Store.open(gpa, io, dir);
     defer store.deinit();
-    const wm = store.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
+    const wm = try store.weightMap();
     var files: std.StringHashMapUnmanaged(void) = .empty;
     defer files.deinit(gpa);
-    var it = wm.object.iterator();
+    var it = wm.iterator();
     while (it.next()) |kv| try files.put(gpa, kv.value_ptr.string, {});
     var total: u64 = 0;
     var fi = files.keyIterator();
     while (fi.next()) |rel| {
         const path = try std.fs.path.join(gpa, &.{ dir, rel.* });
         defer gpa.free(path);
-        var sh = try Shard.load(gpa, io, path);
-        defer sh.close();
-        var ni = sh.f.names.iterator();
+        var sh = try core.safetensors.File.open(gpa, io, path);
+        defer sh.close(io);
+        var ni = sh.names.iterator();
         while (ni.next()) |e| {
             if (!hostOnly(e.key_ptr.*)) total += e.value_ptr.end - e.value_ptr.begin;
         }
@@ -586,10 +312,6 @@ pub fn stitch(gpa: std.mem.Allocator, store: *Store, prefix: []const u8, names: 
 
 test {
     _ = @import("cuda_prompt_wt_test.zig");
-}
-
-test "Flash Next load cache: a mixed PLE shard keeps its runtime pages" {
-    try std.testing.expect(runtimePage("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"));
-    try std.testing.expect(!runtimePage("language_model.model.norm.weight"));
-    try std.testing.expect(!runtimePage("language_model.mtp.norm.weight"));
+    _ = @import("cuda_store.zig");
+    _ = @import("cuda_fitq_bytes.zig");
 }

@@ -68,7 +68,7 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
     r.rows = rows;
     try @import("rotary_cache.zig").append(r, t.log2base, sl.pos8, rows);
     var ce: [2]variants.Const = undefined;
-    try variants.callAs(r, "mtp:qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{h.emb}, variants.width(&ce, "BITS", "GS", m.embed_w));
+    if (m.fitq_embed) |fe| r.fitq.?.embed(r, fe, ids, rows, h.emb) else try variants.callAs(r, "mtp:qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{h.emb}, variants.width(&ce, "BITS", "GS", m.embed_w));
     try r.call("mtp:q4_rms_rows@mtp.enorm", &.{ h.emb, h.enorm, t.eps }, &.{h.en});
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ h.en, sl.md }, &.{t.xs});
     try m.mtpLane(h.fce, "mtp:lane_qmm_bytes_grouped@mtp.fce", h.en, sl.md, rows, D, h.e);
@@ -82,7 +82,7 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
     try r.call("mtp:q4_hc_norm_none#[10240]", &.{h.h[0]}, &.{ h.h[1], t.ssp });
     const down = [_][]const u8{ "mtp:qa_hc_down@mtp.ahc", "mtp:qa_hc_down@mtp.mhc", "mtp:qa_hc_down@mtp.mix" };
     const up = [_][]const u8{ "mtp:qa_hc_up@mtp.ahc", "mtp:qa_hc_up@mtp.mhc", "mtp:qa_hc_up@mtp.mix" };
-    try m.mtpProject(h.h[1], h.ahc, down[0], up[0], t.inj_a, sl.rows);
+    try m.mtpProject(h.h[1], h.ahc, down[0], up[0], t.inj_a, sl.rows, rows);
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, sl.md }, &.{t.xs});
     try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, sl.md, rows, D, t.p);
     try r.call("mtp:q4_attn_prep@mtp.att", &.{ t.p, sl.pos8, h.qn, h.kn, h.iqn, t.eps, t.log2base }, &.{ t.q, t.kout, t.iq });
@@ -140,13 +140,13 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[6144]", &.{ t.aout, md1 }, &.{t.xs});
     try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, 1, 6144, t.branch);
     try r.call("mtp:q4_hc_norm_plain#[10240]", &.{ h.h[1], t.inj_a, t.branch }, &.{ h.h[0], t.ssp });
-    try m.mtpProject(h.h[0], h.mhc, down[1], up[1], t.inj_m, md1);
+    try m.mtpProject(h.h[0], h.mhc, down[1], up[1], t.inj_m, md1, 1);
     try r.router("mtp:q4_router_float@mtp.moe", t.mixed, h.router, md1, t.lg, 1);
     if (r.fsr) |stream| try stream.prepare(r, fz.LAYERS, t.lg, md1, t.pick, t.wts, 1, t.mixed, null, @import("fsr_runtime.zig").guarded(h.xw));
-    if (h.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, 1, h.xw) else if (h.xw) |w| try variants.experts(r, "mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, w) else try r.experts("mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown);
+    if (h.fitq_ex) |fx| try r.fitq.?.experts(r, fx, r.fitq_work.?, t.mixed, t.lg, md1, t.pick, t.wts, 1, t.ydown) else if (h.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, 1, h.xw) else if (h.xw) |w| try variants.experts(r, "mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown, w) else try r.experts("mtp:qa_expert_gateup@mtp.moe.gate", "mtp:qa_expert_down_y@mtp.moe.down", t.mixed, t.lg, h.ex, t.act, t.pick, t.wts, md1, t.ydown);
     try r.call("mtp:q4_hc_norm_grouped#[10240]", &.{ h.h[0], t.inj_m, t.ydown, t.wts, t.lg }, &.{ h.h[1], t.ssp });
     h.last = h.h[1];
-    try m.mtpProject(h.h[1], h.mix, down[2], up[2], t.inj_a, md1);
+    try m.mtpProject(h.h[1], h.mix, down[2], up[2], t.inj_a, md1, 1);
     const x = t.mixed;
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ x, md1 }, &.{t.xs});
     // TP: this Mac's half of the draft vocabulary's tiles, then one exact argmax swap
@@ -173,6 +173,7 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
 }
 
 pub fn mtpLane(m: *Model, l: Lane, role: []const u8, x: Buf, md: Buf, rows: usize, k: usize, y: Buf) !void {
+    if (l.fitq) |f| return m.r.fitq.?.lane(m.r, f, x, rows, y);
     if (l.rows) |d| if (m.r.tp == null) { // a gated head step's rows are its dims' count
         const saved = m.r.limit;
         if (m.r.head_md1 != null) m.r.limit = md;
@@ -185,8 +186,10 @@ pub fn mtpLane(m: *Model, l: Lane, role: []const u8, x: Buf, md: Buf, rows: usiz
     try m.r.call(role, &.{ x, m.t.xs, six.wq, six.sbt, md }, &.{y});
 }
 
-pub fn mtpProject(m: *Model, hn: Buf, hc: Hc, down: []const u8, up: []const u8, inj: Buf, rows: Buf) !void {
+/// `n`: the host's count of the rows `rows` holds (the FITQ seams size their launches by it).
+pub fn mtpProject(m: *Model, hn: Buf, hc: Hc, down: []const u8, up: []const u8, inj: Buf, rows: Buf, n: usize) !void {
     const t = &m.t;
+    if (hc.fitq) |f| return m.r.fitq.?.hc(m.r, f, hn, t.ssp, t.eps, n, t.mixed, inj);
     if (hc.rows) |sh| if (m.r.tp == null) return rows_load.hc(
         m.r,
         sh,

@@ -6,16 +6,19 @@ const batch = prompt.batch;
 const pocket = @import("cuda_pocket.zig");
 const vocab = @import("cuda_prompt_wt.zig").vocab;
 const window_graph = @import("cuda_window_graph.zig");
+const lockstep = @import("cuda_lockstep.zig");
 const Engine = prompt.Engine;
 const Seq = prompt.Seq;
 
-/// A drafted window on one GPU as a graph (one chunk, scores left on the device, no media or adds); true once run.
+/// A drafted window as a graph (one chunk, scores left on the device, no media or adds); true once run. At two ranks
 pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *Seq, ids: []const u32, hooks: batch.Hooks) !bool {
     if (!window_graph.enabled() or hooks.logits != .all or hooks.host_logits or hooks.moe_add != null) return false;
-    if (ids.len > @import("cuda_mtp.zig").max_rows or ids.len > p.s.cap or e.collective != null or seq.media != null or p.m.pocket != null) return false;
+    if (ids.len > @import("cuda_mtp.zig").max_rows or ids.len > p.s.cap or !e.graphable() or seq.media != null or p.m.pocket != null) return false;
     const key = window_graph.Key.init(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks);
+    const a = try lockstep.pick(e.lockstep, .window, &e.graphs.window, .{ e.gpa, key });
+    try e.lockGo();
     try window_graph.stageWindow(p, ids, seq.fed);
-    try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
+    try e.graphs.window.apply(e.gpa, e.stream.*, a, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
     seq.fed += ids.len;
     return true;
 }
@@ -23,9 +26,27 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
 /// A stream's window in a shared pass: its rows, and where its rollback rows, hidden rows and scores go (0: none).
 pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0 };
 
-/// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores.
-pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64) !void {
+/// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores, `taps
+pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps) !void {
+    return windowsPick(e, Tri, tri, wins, out, taps, null, false);
+}
+
+/// `windows` with optional two-card cross-card greedy head pick (`pick`).
+pub fn windowsPick(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, picks: ?[]u32, pick: bool) !void {
+    return windowsHead(e, Tri, tri, wins, out, taps, picks, pick, 0, false);
+}
+
+/// Bucket verify row counts: exact 1..8 (zero dummy work on 1u), step-2 (9..12), 16, step-4 (17..64), step-8 (65..128).
+pub fn bucketVerifyRows(total: usize, limit: usize) usize {
+    const b: usize = if (total <= 8) total else if (total <= 12) std.mem.alignForward(usize, total, 2) else if (total <= 16) 16 else if (total <= 64) std.mem.alignForward(usize, total, 4) else std.mem.alignForward(usize, total, 8);
+    return @min(b, limit);
+}
+
+/// `windows` with optional two-card head reduction: greedy cross-card `pick` (8 B/row) or sampled cross-card top-`k`
+pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, picks: ?[]u32, pick: bool, topk_k: u16, download_topk: bool) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
+    try e.joinRollback();
+    const tp2 = @import("cuda_tp2.zig");
     var total: usize = 0;
     var cap: usize = 0;
     for (wins) |w| {
@@ -34,16 +55,32 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         cap = @max(cap, w.seq.cap);
     }
     if (total > e.chunk) return error.UnexpectedTensor;
-    const lanes = try e.gpa.alloc(batch.Lane, wins.len);
-    defer e.gpa.free(lanes);
-    const ids = try e.gpa.alloc(u32, total);
-    defer e.gpa.free(ids);
+    if (pick) {
+        if (e.tp2 == null or topk_k != 0) return error.UnexpectedTensor;
+        if (picks) |pk| if (pk.len != total) return error.UnexpectedTensor;
+    }
+    if (topk_k != 0) {
+        if (e.tp2 == null or topk_k > tp2.topk_max) return error.UnexpectedTensor;
+    }
+    const mtp_rows = @import("cuda_mtp.zig").round_rows;
+    const overlap = @import("dflash.zig").overlapOptOn();
+    const use_stack = overlap and wins.len <= 32 and total <= mtp_rows;
+    const can_pad = overlap and window_graph.enabled() and e.graphable() and e.tp2 != null and e.ngram_dev != null and pick and topk_k == 0 and total <= mtp_rows and wins.len <= 16;
+    const padded_cap = if (can_pad) bucketVerifyRows(total, @min(e.chunk, mtp_rows)) else total;
+    var lanes_s: [32]batch.Lane = undefined;
+    var ids_s: [mtp_rows]u32 = undefined;
+    var untaught_s: [mtp_rows]bool = undefined;
+    var scales_s: [mtp_rows]f32 = undefined;
+    const lanes = if (use_stack) lanes_s[0..wins.len] else try e.gpa.alloc(batch.Lane, wins.len);
+    defer if (!use_stack) e.gpa.free(lanes);
+    const ids = if (use_stack) ids_s[0..total] else try e.gpa.alloc(u32, total);
+    defer if (!use_stack) e.gpa.free(ids);
     // an untaught stream's rows read no pocket, as in a round
-    const untaught = try e.gpa.alloc(bool, total);
-    defer e.gpa.free(untaught);
-    const scales = try e.gpa.alloc(f32, total);
-    defer e.gpa.free(scales);
-    const s = try e.reserve(total);
+    const untaught = if (use_stack) untaught_s[0..total] else try e.gpa.alloc(bool, total);
+    defer if (!use_stack) e.gpa.free(untaught);
+    const scales = if (use_stack) scales_s[0..total] else try e.gpa.alloc(f32, total);
+    defer if (!use_stack) e.gpa.free(scales);
+    const s = try e.reserve(padded_cap);
     const scores = try e.reserveScores(cap, s.cap);
     var at: usize = 0;
     for (wins, lanes) |w, *l| {
@@ -55,6 +92,8 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
     const reads = pocket.reads(untaught, scales);
     defer e.taught_rows = 0;
     if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+    const head_pick: u64 = if (pick) try e.pickPairs(padded_cap) else 0;
+    const head_topk_buf: u64 = if (topk_k != 0) try e.topkBuf(total, topk_k) else 0;
     var p: batch.Pass(Tri) = .{
         .gpa = e.gpa,
         .io = e.io,
@@ -65,26 +104,68 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         .m = if (reads == .none) e.shipped() else e.model(),
         .seq = lanes[0].seq,
         .lanes = lanes,
-        .hooks = .{ .logits = .all, .logits_out = out },
+        .hooks = .{ .logits = .all, .logits_out = out, .taps = taps, .head_pick = head_pick, .head_topk_buf = head_topk_buf, .head_topk_k = topk_k },
     };
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;
     } else false;
-    if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media) {
-        // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
-        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
-        const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn);
-        try window_graph.stageWindow(&p, ids, 0);
-        try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
-    } else try p.chunk(ids, 0, null);
+    if (window_graph.enabled() and p.m.pocket == null and e.graphable() and !media) {
+        // staged, then the pass as a graph (at two ranks: rank 0's action; device-staged tables enable high replay)
+        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, padded_cap);
+        const staged = attn and (head_pick != 0 or topk_k != 0) and
+            @import("cuda_batch_gdn_lanes.zig").canStage(lanes, s, p.m, false) and
+            for (lanes) |l| {
+                if (l.streams != 0) break false;
+            } else true;
+        const run_ids: []const u32 = if (staged and can_pad and padded_cap > total) blk: {
+            @memset(ids_s[total..padded_cap], 0);
+            break :blk ids_s[0..padded_cap];
+        } else ids;
+        var key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, if (taps) |t| t.out else 0, head_pick, head_topk_buf, topk_k, attn, staged);
+        if (staged) key.rows = @intCast(run_ids.len);
+        const a = try lockstep.pick(e.lockstep, .shared, &e.graphs.shared, .{ e.gpa, key });
+        try e.lockGo();
+        try window_graph.stageWindow(&p, run_ids, 0);
+        try e.graphs.shared.apply(e.gpa, e.stream.*, a, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = run_ids, .pos0 = 0 });
+    } else {
+        try e.lockGo();
+        try p.chunk(ids, 0, null);
+    }
+    if (pick and picks != null) try e.round_ids.?.queuePairs(e.stream.*, total);
+    if (topk_k != 0 and download_topk) try e.round_ids.?.queueTopk(e.stream.*, 2 * tp2.topkLayout(total, topk_k).slab);
     try e.complete();
+    if (pick) if (picks) |pk| for (pk, e.round_ids.?.gotPairs(total)) |*id, pair| {
+        id.* = pair.id;
+    };
     // each stream's last row in its host scores only when asked: the drafted windows' draws read `out`
     const d = e.stream.d;
-    const host = @import("cuda_batch_state.zig").verifyHostLogits();
+    const host = !pick and topk_k == 0 and @import("cuda_batch_state.zig").verifyHostLogits();
     at = 0;
     for (wins) |w| {
         at += w.ids.len;
         if (host) try cuda.memory.download(d, out + (at - 1) * vocab * 2, std.mem.sliceAsBytes(w.seq.logits)[0 .. vocab * 2]);
         w.seq.fed += w.ids.len;
     }
+}
+
+test "bucketVerifyRows buckets 1..64 tightly without crossing step boundaries" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 1), bucketVerifyRows(1, 64));
+    try t.expectEqual(@as(usize, 3), bucketVerifyRows(3, 64));
+    try t.expectEqual(@as(usize, 5), bucketVerifyRows(5, 64));
+    try t.expectEqual(@as(usize, 8), bucketVerifyRows(8, 64));
+    try t.expectEqual(@as(usize, 10), bucketVerifyRows(9, 64));
+    try t.expectEqual(@as(usize, 12), bucketVerifyRows(11, 64));
+    try t.expectEqual(@as(usize, 16), bucketVerifyRows(13, 64));
+    try t.expectEqual(@as(usize, 20), bucketVerifyRows(17, 64));
+    try t.expectEqual(@as(usize, 28), bucketVerifyRows(25, 64));
+    try t.expectEqual(@as(usize, 56), bucketVerifyRows(53, 64));
+    try t.expectEqual(@as(usize, 60), bucketVerifyRows(58, 64));
+    try t.expectEqual(@as(usize, 64), bucketVerifyRows(61, 64));
+    try t.expectEqual(@as(usize, 72), bucketVerifyRows(65, 128));
+    try t.expectEqual(@as(usize, 112), bucketVerifyRows(112, 128));
+    try t.expectEqual(@as(usize, 120), bucketVerifyRows(113, 128));
+    try t.expectEqual(@as(usize, 128), bucketVerifyRows(121, 128));
+    try t.expectEqual(@as(usize, 28), bucketVerifyRows(28, 30));
+    try t.expectEqual(@as(usize, 30), bucketVerifyRows(29, 30));
 }

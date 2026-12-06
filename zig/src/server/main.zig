@@ -176,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (e == error.OutOfMemory) return e;
         return fail(problem);
     };
+    if (cli.kvInt8Refusal(backend, model_type, args.kv_cache)) |why| return fail(why);
     if (std.mem.eql(u8, model_type, "sensenova_loop") and std.mem.eql(u8, backend, "cuda")) {
         if (args.drafter) |name| if (!std.mem.eql(u8, name, "none")) return fail("--drafter: SenseNova Loop on CUDA supports plain decoding only");
         args.no_drafts = true;
@@ -183,7 +184,8 @@ pub fn main(init: std.process.Init) !u8 {
     const draft = try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem);
     args.drafter = draft.dir;
     args.drafter_name = draft.name;
-    if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
+    if (draft.no_drafts) args.no_drafts = true; // --drafter off: no drafting at all, as --no-drafts
+    if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter mtp drafts with the model's own head, --drafter off drafts nothing)", .{draft.name.?});
     if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
     if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);

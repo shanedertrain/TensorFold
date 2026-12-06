@@ -11,6 +11,8 @@ const backend = @import("backend.zig");
 const Model = @import("model.zig").Model;
 const Proposer = lanes.proposer.Proposer;
 const pricing = @import("pricing.zig");
+const md = @import("metal_dflash2.zig");
+const df2_bridge = @import("metal_dflash2_bridge.zig");
 const Fit = pricing.Fit;
 const depth = pricing.depth;
 const depthDrafting = pricing.depthDrafting;
@@ -47,6 +49,7 @@ pub const Drafter = struct {
     kept: f64 = 0, // decayed drafts landed and judged over recent requests: a new request's prior
     tried: f64 = 0,
     rounds: Fit = .{}, // the target's round by its window's rows, from a proposal's return to its outcome
+    dflash2: ?*md.Drafter = null, // non-null when `model` auto-detected a DFlash2DraftModel checkpoint
 
     /// A stream's cache and what it holds; a freed slot keeps both for the next request sharing its prefix.
     pub const Slot = struct {
@@ -81,6 +84,7 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(d: *Drafter) void {
+        if (d.dflash2) |df| df.deinit();
         for (d.slots) |*s| {
             d.drop(s);
             s.seen.deinit(d.gpa);
@@ -113,6 +117,7 @@ pub const Drafter = struct {
 
     /// A prompt chunk and a chained step once, so the first request skips the GPU's first touch.
     pub fn warm(d: *Drafter) !void {
+        if (d.model.dflash2 != null) return;
         var cache = try st.Cache.init(d.model.device, &d.model.config, st.prompt_rows + st.window_rows);
         defer cache.deinit();
         var ids: [st.prompt_rows]u32 = undefined;
@@ -169,11 +174,22 @@ pub const Drafter = struct {
 
     /// The target's admission hooks: a stream's slot grows with it, in its ledger.
     pub fn slotsHook(d: *Drafter) backend.Slots {
+        if (d.model.dflash2 != null) return .{
+            .ctx = d,
+            .growth = growthFn,
+            .prepare = prepareFn,
+            .shed = shedFn,
+            .tap_prepare = df2_bridge.tapPrepare,
+            .on_prefill_taps = df2_bridge.onPrefillTaps,
+            .on_verify_taps = df2_bridge.onVerifyTaps,
+            .on_keep = df2_bridge.onKeep,
+            .on_release = df2_bridge.onRelease,
+        };
         return .{ .ctx = d, .growth = growthFn, .prepare = prepareFn, .shed = shedFn };
     }
 
     /// The slot `proposer` drafts from (null: something else's proposer, or none).
-    fn slotFor(d: *Drafter, proposer: ?Proposer) ?*Slot {
+    pub fn slotFor(d: *Drafter, proposer: ?Proposer) ?*Slot {
         const p = proposer orelse return null;
         if (p.vtable != &Request.vtable) return null;
         const r: *Request = @ptrCast(@alignCast(p.ptr));
@@ -407,6 +423,7 @@ pub const Request = struct {
             return r.out.items;
         }
         const d = r.d;
+        if (d.dflash2) |df| return df2_bridge.propose(r, df, context, max_draft);
         const slot = &d.slots[r.slot];
         r.alone = d.sharers() <= 1;
         const probe = r.aside + 1 >= r.gap;

@@ -236,7 +236,7 @@ test "rank graphs: a group of heads with a collective attached runs as its graph
     try t.expectEqual([5]usize{ 1, 0, 1, 1, 2 }, counts(e.graphs.head_many));
 }
 
-test "rank graphs: a rollback with a collective attached runs as its graph; swapped states update it in place" {
+test "rank graphs: a rollback with a collective attached runs as its graph; swapped states get a graph beside it" {
     var r: Rig = undefined;
     r.init();
     defer r.restore();
@@ -247,10 +247,26 @@ test "rank graphs: a rollback with a collective attached runs as its graph; swap
     const d: Draft = .{};
     for (0..3) |_| try roll.graphed(&e, &s, &q, &d, 2, Replay{});
     try t.expectEqual([5]usize{ 1, 0, 1, 1, 2 }, counts(e.graphs.rollback));
-    // the round's verify swapped every state with the draft's spare (Draft.settle): the held graph takes them
-    for (&q.state, 0..) |*b, i| b.ptr = 0x9000_0000 + i * 0x10000;
+    // the round's verify swapped every state with the draft's spare (Draft.settle): met once, the held graph is updated
+    const own = q.state;
+    const spare = blk: {
+        var x = q.state;
+        for (&x, 0..) |*b, i| b.ptr = 0x9000_0000 + i * 0x10000;
+        break :blk x;
+    };
+    q.state = spare;
     for (0..2) |_| try roll.graphed(&e, &s, &q, &d, 2, Replay{});
     try t.expectEqual([5]usize{ 1, 1, 2, 1, 4 }, counts(e.graphs.rollback));
+    // swapped back by the next whole keep: the first buffers came back, so they get a graph of their own beside it
+    q.state = own;
+    try roll.graphed(&e, &s, &q, &d, 2, Replay{});
+    try t.expectEqual([5]usize{ 2, 1, 2, 1, 5 }, counts(e.graphs.rollback));
+    // from here both sets replay, nothing is recorded again
+    q.state = spare;
+    try roll.graphed(&e, &s, &q, &d, 2, Replay{});
+    q.state = own;
+    try roll.graphed(&e, &s, &q, &d, 2, Replay{});
+    try t.expectEqual([5]usize{ 2, 1, 4, 1, 7 }, counts(e.graphs.rollback));
 }
 
 fn headKey(d: Draft, rows: usize, last: bool, scores: bool, input: u64, s: parts.Scratch, score_rows: u64) wg.HeadKey {

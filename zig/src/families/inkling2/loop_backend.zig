@@ -8,7 +8,6 @@ const dspark = @import("dspark.zig");
 
 const Model = engine.Model;
 const Kernels = engine.Kernels;
-const prompt_rows = engine.prompt_rows;
 const window_rows = engine.window_rows;
 const round_rows = engine.round_rows;
 const token_ring = 1024;
@@ -97,16 +96,18 @@ pub const Backend = struct {
 
     fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
         const b = self(ptr);
-        const mtp = b.m.w.c.mtp orelse return error.UnsupportedInkling2Taps;
-        if (mtp.taps_n != dspark.taps.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &dspark.taps) or
-            !std.mem.eql(u32, taps, &dspark.taps)) return error.UnsupportedInkling2Taps;
-        if (b.k.draft == null) return error.DSparkKernelsMissing;
+        if (!std.mem.eql(u32, taps, &dspark.taps)) return error.UnsupportedInkling2Taps;
+        if (b.m.w.c.mtp) |mtp| {
+            if (mtp.taps_n != dspark.taps.len or !std.mem.eql(u32, mtp.taps[0..mtp.taps_n], &dspark.taps))
+                return error.UnsupportedInkling2Taps;
+        }
+        if (!b.k.hasDraftKernels()) return error.DSparkKernelsMissing;
         try b.m.prepareTaps();
     }
 
     fn features(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
         const b = self(ptr);
-        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or b.k.draft == null) return error.UnpreparedInkling2Taps;
+        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
         const l = try b.laneOf(s);
         if (start < l.base or count == 0 or start + count > l.base + l.tap_rows) return error.Inkling2TapsNotHeld;
         const row_bytes = dspark.taps.len * dspark.hidden * 2;
@@ -122,7 +123,7 @@ pub const Backend = struct {
 
     fn prefillFeatures(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
         const b = self(ptr);
-        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or b.k.draft == null) return error.UnpreparedInkling2Taps;
+        if (!std.mem.eql(u32, taps, &dspark.taps) or b.m.s.taps == 0 or !b.k.hasDraftKernels()) return error.UnpreparedInkling2Taps;
         const l = try b.opening(s);
         errdefer release(ptr, s);
         while (true) {
@@ -219,7 +220,8 @@ pub const Backend = struct {
         const prompt = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        var end = @min(prompt.len, (at / prompt_rows + 1) * prompt_rows);
+        const step = b.m.prompt_rows;
+        var end = @min(prompt.len, (at / step + 1) * step);
         for (s.reuse.marks) |mark| {
             if (mark > at and mark < end) end = mark;
         }
@@ -245,7 +247,12 @@ pub const Backend = struct {
 
     fn drawRows(b: *Backend, l: *const Lane, logits: u64, rows: usize, position0: u64, at: usize) !void {
         const v = b.m.w.c.text.unpadded_vocab;
-        if (!l.sampled) return ops.top1(&b.k.glue, b.s, logits, rows, v, v, 0, b.m.s.t + at * 4, b.tokens.ptr + at * 4);
+        if (!l.sampled) {
+            if (engine.p3OptOn() and rows <= window_rows) {
+                return ops.top1Fast(&b.k.glue, b.s, logits, rows, v, v, 0, b.m.s.t + 8192, b.m.s.t + 16384, b.m.s.t + at * 4, b.tokens.ptr + at * 4);
+            }
+            return ops.top1(&b.k.glue, b.s, logits, rows, v, v, 0, b.m.s.t + at * 4, b.tokens.ptr + at * 4);
+        }
         try ops.tobf(&b.k.glue, b.s, logits, rows, v, v, b.logits16.ptr, v, 0, v);
         const metadata = [4]i32{ @intCast(position0 - 1), 0, 0, 0 };
         try b.upload(b.meta.ptr, std.mem.asBytes(&metadata));
@@ -328,12 +335,35 @@ pub const Backend = struct {
         return h;
     }
 
-    /// Every window in one forward (loop_round.zig): each stream's rows on its own slot, its bits its solo window's.
-    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-        const b = self(ptr);
-        if (windows.len == 0 or windows.len != out.len or windows.len > engine.max_slots) return error.BadWindows;
+    fn verifyOne(b: *Backend, w: be.Window, out: *be.Verified) anyerror!void {
+        if (w.held != 0) return error.NoHeldDrafts;
+        if (w.parents != null) return error.ChainsOnly;
+        if (w.masks.len != 0) return error.StructuresUnsupported;
+        const l = try b.laneOf(w.stream);
+        const n = w.rows();
+        if (n == 0 or n > window_rows) return error.WindowTooWide;
+        l.base = l.len;
+        l.rows.clearRetainingCapacity();
+        try l.rows.append(b.gpa, w.pending);
+        try l.rows.appendSlice(b.gpa, w.tokens);
+        for (w.positions, 0..) |position, i| if (position != l.base + i + 1) return error.PositionMismatch;
+        l.tap_row0 = 0;
+        l.tap_rows = n;
+        try b.m.forward(b.k, b.s, l.rows.items, l.base, 0, n, n > 1);
+        try b.drawRows(l, b.m.s.logits, n, w.positions[0], token_ring);
+        var got: [window_rows]u32 = undefined;
+        try b.s.synchronize();
+        try b.tokens.download(token_ring * 4, std.mem.sliceAsBytes(got[0..n]));
+        @memcpy(out.sampled[0..n], got[0..n]);
+        @memcpy(out.drafts[0 .. n - 1], l.rows.items[1..n]);
+        l.len = l.base + n;
+    }
+
+    /// Batched multi-stream verify over arbitrary chains (loop_round.zig), preserving per-stream DSpark taps.
+    fn verifyChains(b: *Backend, windows: []const be.Window, out: []be.Verified) anyerror!void {
         var chains: [engine.max_slots]engine.Model.Chain = undefined;
         var total: usize = 0;
+        var any_draft = false;
         for (windows, 0..) |w, i| {
             if (w.held != 0) return error.NoHeldDrafts;
             if (w.parents != null) return error.ChainsOnly;
@@ -341,6 +371,7 @@ pub const Backend = struct {
             const l = try b.laneOf(w.stream);
             const n = w.rows();
             if (n == 0 or n > window_rows) return error.WindowTooWide;
+            if (n > 1) any_draft = true;
             l.base = l.len;
             l.rows.clearRetainingCapacity();
             try l.rows.append(b.gpa, w.pending);
@@ -352,7 +383,7 @@ pub const Backend = struct {
             total += n;
         }
         if (total > round_rows) return error.RoundTooWide;
-        try b.m.forwardChains(b.k, b.s, chains[0..windows.len], 0, total, true);
+        try b.m.forwardChains(b.k, b.s, chains[0..windows.len], 0, total, any_draft);
         const v = b.m.w.c.text.unpadded_vocab;
         var at: usize = 0;
         for (windows) |w| {
@@ -374,6 +405,66 @@ pub const Backend = struct {
         }
     }
 
+    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+        const b = self(ptr);
+        if (windows.len == 0 or windows.len != out.len or windows.len > engine.max_slots) return error.BadWindows;
+        if (windows.len == 1) return b.verifyOne(windows[0], &out[0]);
+        var total_rows: usize = 0;
+        var any_draft = false;
+        var any_sampled = false;
+        var segs: [engine.max_slots]engine.BatchSeg = undefined;
+        var tok_buf: [engine.max_slots][1]u32 = undefined;
+        for (windows) |w| {
+            if (w.held != 0) return error.NoHeldDrafts;
+            if (w.parents != null) return error.ChainsOnly;
+            if (w.masks.len != 0) return error.StructuresUnsupported;
+            const n = w.rows();
+            if (n == 0) return error.WindowTooWide;
+            if (n > 1) any_draft = true;
+            total_rows += n;
+            const slot_idx = b.slotOf(w.stream) orelse return error.UnknownStream;
+            const l = &(b.lanes_[slot_idx] orelse return error.UnknownStream);
+            if (l.sampled) any_sampled = true;
+        }
+        if (any_draft or total_rows > window_rows or b.m.slot_pool == null) {
+            return b.verifyChains(windows, out);
+        }
+        for (windows, 0..) |w, i| {
+            const slot_idx = b.slotOf(w.stream) orelse return error.UnknownStream;
+            const l = &(b.lanes_[slot_idx] orelse return error.UnknownStream);
+            l.base = l.len;
+            l.tap_row0 = i;
+            l.tap_rows = 1;
+            l.rows.clearRetainingCapacity();
+            try l.rows.append(b.gpa, w.pending);
+            if (w.positions[0] != l.base + 1) return error.PositionMismatch;
+            tok_buf[i] = .{w.pending};
+            segs[i] = .{ .slot = slot_idx, .tokens = &tok_buf[i], .p0 = l.base };
+        }
+        try b.m.forwardBatch(b.k, b.s, segs[0..windows.len]);
+        const v = b.m.w.c.text.unpadded_vocab;
+        if (!any_sampled) {
+            if (engine.p3OptOn()) {
+                try ops.top1Fast(&b.k.glue, b.s, b.m.s.logits, windows.len, v, v, 0, b.m.s.t + 8192, b.m.s.t + 16384, b.m.s.t + token_ring * 4, b.tokens.ptr + token_ring * 4);
+            } else try ops.top1(&b.k.glue, b.s, b.m.s.logits, windows.len, v, v, 0, b.m.s.t + token_ring * 4, b.tokens.ptr + token_ring * 4);
+        } else {
+            for (windows, 0..) |w, i| {
+                const slot_idx = b.slotOf(w.stream).?;
+                const l = &b.lanes_[slot_idx].?;
+                try b.drawRows(l, b.m.s.logits + i * v * 4, 1, w.positions[0], token_ring + i);
+            }
+        }
+        var got: [engine.max_slots]u32 = undefined;
+        try b.s.synchronize();
+        try b.tokens.download(token_ring * 4, std.mem.sliceAsBytes(got[0..windows.len]));
+        for (windows, 0..) |w, i| {
+            const slot_idx = b.slotOf(w.stream).?;
+            const l = &b.lanes_[slot_idx].?;
+            out[i].sampled[0] = got[i];
+            l.len = l.base + 1;
+        }
+    }
+
     fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const b = self(ptr);
         if (windows.len != paths.len) return error.BadWindows;
@@ -381,7 +472,7 @@ pub const Backend = struct {
             const l = try b.laneOf(w.stream);
             if (path.len == 0 or path.len > l.rows.items.len) return error.EmptyPath;
             for (path, 0..) |row, i| if (row != i) return error.ChainsOnly;
-            try b.m.rewind(b.k, b.s, path.len);
+            if (path.len < l.rows.items.len) try b.m.rewind(b.k, b.s, path.len);
             l.len = l.base + path.len;
         }
     }

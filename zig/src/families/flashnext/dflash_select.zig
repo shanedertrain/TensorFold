@@ -1,0 +1,172 @@
+//! DFlash2's path selector: each draft among its row's 16 likeliest, scored by the previous draft's codebook row.
+const std = @import("std");
+const df = @import("dflash.zig");
+const CW = df.CW;
+const RANK = df.RANK;
+const TOPK = df.TOPK;
+
+fn bf(x: u16) f32 {
+    return @bitCast(@as(u32, x) << 16);
+}
+
+/// Stream `i`'s `p_rows` drafts: each row's best of 16 by logit plus codebook score, and that pick's chance.
+pub fn select(dr: *const df.Drafter, i: usize, q: df.Req, p_rows: usize) void {
+    selectSlice(dr, dr.cand, dr.gh, i, q, p_rows, false);
+}
+
+/// Bit-exact selector reading `cand` and `gh` slices directly (optional software prefetch of `dr.succ` rows).
+pub fn selectSlice(dr: *const df.Drafter, cand: []const i32, gh: []const f32, i: usize, q: df.Req, p_rows: usize, prefetch: bool) void {
+    var prev: usize = q.anchor;
+    const stride = if (dr.head64) p_rows else df.BLOCK;
+    for (1..p_rows + 1) |t| {
+        const r = if (dr.head64) i * stride + (t - 1) else i * stride + t;
+        const blk = cand[r * CW ..][0..CW];
+        const g = gh[r * RANK ..][0..RANK];
+        const P = dr.pred[prev * RANK ..][0..RANK];
+        if (prefetch) {
+            // Issue parallel DRAM prefetches across all 16 candidate rows while computing pg = P * g.
+            for (0..TOPK) |m| {
+                const row_ptr = dr.succ.ptr + @as(usize, @intCast(blk[m])) * RANK;
+                @prefetch(row_ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+                @prefetch(row_ptr + 64, .{ .rw = .read, .locality = 1, .cache = .data });
+                @prefetch(row_ptr + 128, .{ .rw = .read, .locality = 1, .cache = .data });
+                @prefetch(row_ptr + 192, .{ .rw = .read, .locality = 1, .cache = .data });
+            }
+        }
+        var pg: [RANK]f32 = undefined;
+        for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+        var sc: [TOPK]f32 = undefined;
+        var best: usize = 0;
+        for (0..TOPK) |m| {
+            const Sc = dr.succ[@as(usize, @intCast(blk[m])) * RANK ..][0..RANK];
+            var dot: f32 = 0;
+            for (pg, Sc) |a, b| dot += a * bf(b);
+            sc[m] = @as(f32, @bitCast(blk[TOPK + m])) + dot;
+            if (sc[m] > sc[best]) best = m;
+        }
+        var z: f64 = 0;
+        for (sc) |x| z += @exp(@as(f64, x - sc[best]) / dr.temp);
+        q.out[t - 1] = @intCast(blk[best]);
+        q.probs[t - 1] = 1.0 / z;
+        prev = @intCast(blk[best]);
+    }
+}
+
+const max_workers = 3;
+
+const SelectPool = struct {
+    const Job = struct {
+        dr: *const df.Drafter = undefined,
+        cand: []const i32 = &.{},
+        gh: []const f32 = &.{},
+        active: []const df.Req = &.{},
+        p_rows: usize = 0,
+        per: usize = 0,
+        n_workers: usize = 1,
+    };
+
+    var init_once = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready, 3=failed
+    var epoch = std.atomic.Value(u32).init(0);
+    var done = std.atomic.Value(u32).init(0);
+    var job: Job = .{};
+
+    fn futexWait(addr: *const u32, expected: u32) void {
+        if (comptime @import("builtin").os.tag == .linux) {
+            _ = std.os.linux.futex_4arg(addr, .{ .cmd = .WAIT, .private = true }, expected, null);
+        } else {
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn futexWake(addr: *const u32, n: u32) void {
+        if (comptime @import("builtin").os.tag == .linux) {
+            _ = std.os.linux.futex_3arg(addr, .{ .cmd = .WAKE, .private = true }, n);
+        }
+    }
+
+    fn workerLoop(wid: usize) void {
+        var seen: u32 = 0;
+        while (true) {
+            var cur = epoch.load(.acquire);
+            var spins: u32 = 0;
+            while (cur == seen) {
+                spins += 1;
+                if (spins < 4000) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    futexWait(&epoch.raw, seen);
+                    spins = 0;
+                }
+                cur = epoch.load(.acquire);
+            }
+            seen = cur;
+            if (wid < job.n_workers) {
+                const lo = wid * job.per;
+                const hi = @min(job.active.len, lo + job.per);
+                if (lo < hi) {
+                    for (lo..hi) |idx| selectSlice(job.dr, job.cand, job.gh, idx, job.active[idx], job.p_rows, true);
+                }
+            }
+            _ = done.fetchAdd(1, .release);
+        }
+    }
+
+    fn ensure() bool {
+        const s = init_once.load(.acquire);
+        if (s == 2) return true;
+        if (s == 3) return false;
+        if (init_once.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            for (0..max_workers) |w| {
+                const t = std.Thread.spawn(.{}, workerLoop, .{w + 1}) catch {
+                    init_once.store(3, .release);
+                    return false;
+                };
+                t.detach();
+            }
+            init_once.store(2, .release);
+            return true;
+        }
+        while (init_once.load(.acquire) == 1) std.atomic.spinLoopHint();
+        return init_once.load(.acquire) == 2;
+    }
+
+    fn run(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize, n_workers: usize) bool {
+        if (!ensure()) return false;
+        const per = (active.len + n_workers - 1) / n_workers;
+        job = .{ .dr = dr, .cand = cand, .gh = gh, .active = active, .p_rows = p_rows, .per = per, .n_workers = n_workers };
+        done.store(0, .release);
+        _ = epoch.fetchAdd(1, .acq_rel);
+        futexWake(&epoch.raw, max_workers);
+        const hi0 = @min(active.len, per);
+        for (0..hi0) |idx| selectSlice(dr, cand, gh, idx, active[idx], p_rows, true);
+        while (done.load(.acquire) < max_workers) std.atomic.spinLoopHint();
+        return true;
+    }
+};
+
+/// Bit-exact prefetched + multi-threaded batch selection across `active` streams (up to 4 threads for S >= 4).
+pub fn selectBatch(dr: *const df.Drafter, cand: []const i32, gh: []const f32, active: []const df.Req, p_rows: usize) void {
+    const n = active.len;
+    if (n < 4) {
+        for (active, 0..) |q, i| selectSlice(dr, cand, gh, i, q, p_rows, true);
+        return;
+    }
+    const n_workers: usize = @min(@as(usize, 4), n / 2);
+    if (SelectPool.run(dr, cand, gh, active, p_rows, n_workers)) return;
+    const Worker = struct {
+        fn run(dr_: *const df.Drafter, cand_: []const i32, gh_: []const f32, act: []const df.Req, pr: usize, lo: usize, hi: usize) void {
+            for (lo..hi) |idx| selectSlice(dr_, cand_, gh_, idx, act[idx], pr, true);
+        }
+    };
+    const per = (n + n_workers - 1) / n_workers;
+    var threads: [3]?std.Thread = @splat(null);
+    for (1..n_workers) |w| {
+        const lo = w * per;
+        const hi = @min(n, lo + per);
+        if (lo >= hi) continue;
+        threads[w - 1] = std.Thread.spawn(.{}, Worker.run, .{ dr, cand, gh, active, p_rows, lo, hi }) catch null;
+        if (threads[w - 1] == null) Worker.run(dr, cand, gh, active, p_rows, lo, hi);
+    }
+    Worker.run(dr, cand, gh, active, p_rows, 0, @min(n, per));
+    for (threads) |mt| if (mt) |t| t.join();
+}

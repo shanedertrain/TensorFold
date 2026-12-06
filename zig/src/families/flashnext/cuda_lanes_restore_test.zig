@@ -76,9 +76,7 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
     // A successful create, followed by a successful restore if the lane attempts it.
     try peer.sendHeader(.{ .kind = .ack, .sequence = 1, .object = 1 }, wire.deadline(1000));
     try peer.sendHeader(.{ .kind = .ack, .sequence = 2, .object = 1 }, wire.deadline(1000));
-    var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine };
-    rank.collective.failed = false;
-    rank.collective.round_graph = null;
+    var rank: ranks.Session = .{ .gpa = a, .rank = 0, .link = .{ .fd = pair[0] }, .collective = null, .engine = &engine };
     var ids = [_]u32{1};
     var head: mtp.Head = undefined;
     head.ids = &ids;
@@ -89,7 +87,10 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
     self.stream = stream;
     self.ranks = &rank;
     self.head = if (drafting) &head else null;
+    self.dflash = null;
     self.lanes = .empty;
+    self.parked = null;
+    self.reply_copy = false;
     self.parts = .{};
     defer self.lanes.deinit(a);
     var kept: snap.Snap = .{ .rank_id = 99, .buf = undefined, .at = 2, .history = .{ 8, 9 }, .head = with_head };
@@ -163,10 +164,7 @@ fn follower(comptime Cuda: type, frames: []const wire.Header, setup: *const fn (
     }
     const leader: wire.Link = .{ .fd = pair[1] };
     for (frames) |h| try leader.sendHeader(h, wire.deadline(1000));
-    var rank: ranks.Session = .{ .gpa = a, .rank = 1, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = &engine, .drafting = true };
-    rank.collective.failed = false;
-    rank.collective.round_graph = null;
-    rank.collective.comm = null;
+    var rank: ranks.Session = .{ .gpa = a, .rank = 1, .link = .{ .fd = pair[0] }, .collective = null, .engine = &engine, .drafting = true };
     defer rank.seqs.deinit(a);
     defer rank.windows.deinit(a);
     defer rank.saved.deinit(a);
@@ -249,7 +247,7 @@ pub fn Cases(comptime Cuda: type, comptime open: anytype, comptime restore: anyt
             };
             try follower(Cuda, &frames, struct {
                 fn setup(_: *prompt.Seq, w: *mtp.Draft) void {
-                    w.len = 9; // the follower's window never holds the head's rows, and its counters don't outlive a restore
+                    w.len = 9; // the follower's window never holds the head's rows, and its counters don't outlive a re
                     w.rows = 1;
                 }
             }.setup, struct {

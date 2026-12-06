@@ -23,15 +23,15 @@ pub fn front(k: anytype, stream: cuda.Stream, lw: *const Layer, proj: u64, conv:
     try cuda.launch.launch(k.front_log, .{ .grid = .{ .x = @intCast(rows), .y = gdn.nk + gdn.nv }, .block = .{ .x = 256 } }, stream, &f);
 }
 
-/// fn_gdn_rows_late: the pending rows on `state`, then the window's rows into ys, the end to keep.state_out.
+/// fn_gdn_rows_late: the pending rows on `state`, then the window's rows into ys; no end state (the rows stay pending).
 pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, state: u64, rows: usize, ys: u64) !void {
-    if (keep.state_out == 0) return error.UnexpectedTensor;
+    if (keep.state_out != 0) return error.UnexpectedTensor;
     var a: cuda.Args = .{};
     a.add(gq);
     a.add(keep.log);
     a.add(keep.log_ctl);
     a.add(cint(parts.late_rows));
-    a.add(cint(parts.late_store));
+    a.add(cint(parts.lateStore()));
     a.add(state);
     a.add(keep.state_out);
     a.add(cint(rows));

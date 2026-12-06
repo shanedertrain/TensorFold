@@ -33,6 +33,8 @@ const gpuMode = Engine.gpuMode;
 const statesCopy = Engine.statesCopy;
 const chunkCall = Engine.chunkCall;
 const isEos = Engine.isEos;
+const df2 = @import("dflash2_encode.zig");
+const BLOCK = @import("dflash2.zig").BLOCK;
 
 pub fn generate(e: *Engine, prompt: []const u32, max_tokens: usize, eos: []const u32, depth: ?usize, out: Out) !Result {
     return e.generateFrom(prompt, 0, &.{}, max_tokens, eos, depth, .{}, out);
@@ -66,6 +68,13 @@ pub fn generateFrom(e: *Engine, prompt: []const u32, from: usize, marks: []const
     var dr: marks_mod.Driver = .{ .marks = marks };
     const ps = [2]*Prompt{ e.pr, e.pr2 };
     var calls: CallLog = .{};
+    // DFlash2 on one Mac when the reply drafts: the prompt's passes keep the taps its first block reads
+    const dfl = if (r.tp == null and (depth orelse 1) > 0) e.df else null;
+    if (dfl) |d| {
+        d.promptBegin(from, prompt.len);
+        m.taps = &d.taps;
+    }
+    defer m.taps = null;
     while (at < prompt.len) {
         if (try e.agree(out.cancelled(out.ctx))) return .{ .reason = .cancelled };
         const t_call = platform.c.mach_absolute_time();
@@ -90,8 +99,10 @@ pub fn generateFrom(e: *Engine, prompt: []const u32, from: usize, marks: []const
                     span[k] = .{ s, if (s + n < prompt.len) n else n - 1 };
                 }
                 const mine = span[tp.rank];
-                try e.pr.mtpKeys(m, mine[0], prompt[mine[0] + 1 .. mine[0] + 1 + mine[1]], e.pr.last);
-                try e.pr.pairMtp(m, tp, mine, span[1 - tp.rank]);
+                if (m.hasMtp()) {
+                    try e.pr.mtpKeys(m, mine[0], prompt[mine[0] + 1 .. mine[0] + 1 + mine[1]], e.pr.last);
+                    try e.pr.pairMtp(m, tp, mine, span[1 - tp.rank]);
+                }
                 const last_call = at + call.rows == prompt.len;
                 try dr.cross(e, passed[0..n_passed], segments.rows(call.rows, 2, 0), segments.start(call.rows, 2, tp.rank), last_call);
                 last_n = 1; // m.last points at the last row
@@ -129,7 +140,7 @@ pub fn generateFrom(e: *Engine, prompt: []const u32, from: usize, marks: []const
             const s = at + segments.start(c.rows, c.parts, k);
             const n = segments.rows(c.rows, c.parts, k);
             const nexts = if (s + n < prompt.len) n else n - 1;
-            try p.mtpKeys(m, s, prompt[s + 1 .. s + 1 + nexts], p.last);
+            if (dfl == null and m.hasMtp()) try p.mtpKeys(m, s, prompt[s + 1 .. s + 1 + nexts], p.last);
             last_n = n;
         }
         for (inside[0..n_in], 0..) |row, j| { // the passed marks: the cache keeps each from where the call left it
@@ -140,6 +151,7 @@ pub fn generateFrom(e: *Engine, prompt: []const u32, from: usize, marks: []const
         at += c.rows;
         dr.after(out, at, n_in);
     }
+    if (dfl) |d| try df2.absorbPrompt(d, m, prompt.len);
     out.prefilled(out.ctx);
     pick = watch.first(pick);
     const first_stop = out.tokens(out.ctx, &.{pick}) or isEos(eos, pick);
@@ -147,6 +159,8 @@ pub fn generateFrom(e: *Engine, prompt: []const u32, from: usize, marks: []const
     if (e.call_log) calls.log(if (r.tp) |tp| tp.rank else 0);
     if (try e.agree(first_stop)) return .{ .reason = .stop };
     if (max_tokens <= 1) return .{ .reason = .length };
+    e.df_live = dfl != null;
+    defer e.df_live = false;
     return e.decode(prompt, pick, .{ .b = m.last.b, .off = m.last.off + (last_n - 1) * WIDE * 2 }, max_tokens, eos, depth, &watch, out, null);
 }
 
@@ -184,21 +198,23 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
     var head_rate: f64 = 0.6;
     const long = prompt.len + max_tokens + 8 > 4 * TOP;
     // tree rounds (FZ_TREE) for drafted greedy replies without a thinking budget, below the indexer's selection
-    const drafted = if (depth) |d| d > 0 else true;
-    const tr: ?*tree_mod.Tree = if (e.tree) |t| (if (drafted and out.sampling == null and !watch.armed and r.tp == null and !long) t else null) else null;
+    const drafted = (if (depth) |d| d > 0 else true) and (e.df_live or m.hasMtp());
+    const dfl = if (e.df_live) e.df else null; // DFlash2's blocks draft the rounds (generateFrom filled its context)
+    const tr: ?*tree_mod.Tree = if (e.tree) |t| (if (drafted and dfl == null and out.sampling == null and !watch.armed and r.tp == null and !long) t else null) else null;
     r.tree = tr;
     defer r.tree = null;
     if (tr) |t| t.select(prompt);
     // gated lanes (FZ_GATE), greedy or sampled, at any context: the head's confidence sets each round's width
-    const gt: ?*gate_mod.Gate = if (e.gate) |g| (if (tr == null and drafted and !watch.armed and r.tp == null) g else null) else null;
+    const gt: ?*gate_mod.Gate = if (e.gate) |g| (if (tr == null and dfl == null and drafted and !watch.armed and r.tp == null) g else null) else null;
     const gfix: ?usize = if (platform.c.getenv("FZ_GATE_FIX")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null; // dev: a fixed host window
-    const fixed = if (tr) |t| t.a + t.b else if (gt != null) (gfix orelse gate_mod.WMAX_FIRST) - 1 else depth;
-    const depth0 = fixed orelse if (by_cost) |*c| c.pick() else rule.pick();
+    const fixed: ?usize = if (!drafted) 0 else if (tr) |t| t.a + t.b else if (gt != null) (gfix orelse gate_mod.WMAX_FIRST) - 1 else depth;
+    const rule0 = fixed orelse if (by_cost) |*c| c.pick() else rule.pick();
+    const depth0 = if (dfl != null) @min(rule0, BLOCK - 1) else rule0; // a block drafts seven at most
     var next_depth: usize = depth0; // the rule's drafts for the next round to encode (rank 0's in speed-up mode)
     var gw: usize = gfix orelse gate_mod.WMAX_FIRST; // a gated reply's window, rows (up to the gate's width)
     const w = e.wids.b.slice(u32, 16);
     w[0] = pick;
-    if (depth0 > 0) { // the head: the last prompt row with the first token, then its chain
+    if (depth0 > 0 and dfl == null) { // the head: the last prompt row with the first token, then its chain
         m.mtp.pos = prompt.len - 1;
         w[1] = try m.mtpRun(&.{pick}, streams);
         for (2..(if (tr) |t| t.a else depth0) + 1) |j| w[j] = try m.mtpChain(w[j - 1]);
@@ -246,8 +262,14 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
     }
     if (long) {
         r.gsel = e.tsel;
-        m.mtp.gsel = e.msel;
+        if (m.hasMtp()) m.mtp.gsel = e.msel;
     }
+    const cpu_ple = m.ple.fitq != null;
+    const saved_gdn_kept = if (cpu_ple and handoff != null) r.gdn_kept else null;
+    if (cpu_ple and handoff != null) r.gdn_kept = null;
+    defer if (saved_gdn_kept) |p| {
+        r.gdn_kept = p;
+    };
     const base = r.event_value;
     var cbs: [4]?mtl.CommandBuffer = .{ null, null, null, null };
     var widths: [4]usize = undefined;
@@ -261,8 +283,8 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
     var kv_len: usize = m.pos; // the cache's rows after the rounds landed so far
     while (true) {
         const wr = widths[round % 4];
-        const cb = r.queue.commandBuffer();
-        if (round > 0) cb.waitForEvent(r.event, base + round);
+        var cb = r.queue.commandBuffer();
+        if (!cpu_ple and round > 0) cb.waitForEvent(r.event, base + round);
         r.begin(cb, .serial);
         errdefer if (r.fsr != null) r.abort();
         m.t.rows = if (gt) |g| g.rows() else e.rows_w[wr];
@@ -276,7 +298,7 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
                 r.ar = ar0;
             } else e.statesCopy(r.gdn_kept == null); // kept states replay the kept rows themselves
             r.copyKept(e.cins[(round - 1) % 2], e.cins[round % 2], PLE_TAIL * WIDE / 2, WIDE / 2, 0, 0, 1, 0);
-            if (wr > 1) {
+            if (wr > 1 and dfl == null) {
                 // a sampled reply's drafts by its keyed rule, at each row's draw position (cache length + 1 + j)
                 const kd: ?sample.HeadDraw = if (out.sampling) |p| (if (sample.keyed()) .{ .s = p, .pos = e.draw_at } else null) else null;
                 if (kd != null) {
@@ -305,10 +327,24 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
                 } else if (e.copy) lookupEncode(e, wr, gt, lenient, 0); // copied drafts replace the head's, closed steps' too
             }
         }
+        if (dfl) |d| { // the last window's kept rows into the drafter's context, then this window's drafts
+            if (round > 0) df2.absorbWindow(d, widths[(round - 1) % 4]);
+            if (wr > 1) {
+                const slots = @min(wr - 1, BLOCK - 1);
+                try df2.block(d, m, e.wids, e.mdims_w[slots], slots);
+            }
+            if (round > 0 and wr > 1 and e.copy) lookupEncode(e, wr, null, copy_rate + 0.05 >= head_rate, 0);
+        }
         if (watch.armed) think.force(r, e.wids, e.hist, wr); // the close's tokens as the window's drafts
         m.ple.cin = e.cins[round % 2];
         m.rec_slot = round % 2;
         if (tr) |t| t.pleIds(r, wr, e.wids, m.t.ple_meta, m.t.ple_ids) else m.pleIdsGpu(wr, e.wids);
+        if (cpu_ple) {
+            // FITQ's n-gram table stages on CPU from GPU t.ple_ids: finish drafting/hashing first.
+            try m.finish(cb);
+            cb = r.queue.commandBuffer();
+            r.begin(cb, .serial);
+        }
         w_sum += wr;
         const ub = (@as(usize, @intCast(T)) + w_sum) / 4 + 2;
         if (r.gsel) |*g| g.nb_ub = ub;
@@ -325,7 +361,8 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
         // the widest windows while copies land whole (a gated reply's too); otherwise the gate's or the head's rule
         const copying = e.copy and copy_rate + 0.05 >= head_rate and copy_rate > 0.9;
         const copy_d = if (by_cost) |*c| c.copyDrafts(copy_rate) else MAXR - 1;
-        const wn = (if (tr != null) fixed.? else if (gt != null) (if (copying) copy_d else gw - 1) else if (fixed) |d| d else if (copying) copy_d else next_depth) + 1;
+        const wanted = (if (tr != null) fixed.? else if (gt != null) (if (copying) copy_d else gw - 1) else if (fixed) |d| d else if (copying) copy_d else next_depth) + 1;
+        const wn = if (dfl != null and !copying) @min(wanted, BLOCK) else wanted; // copies fill windows past a block
         widths[(round + 1) % 4] = wn;
         if (watch.armed) think.span(r, m.t.picks, wr); // and in place of the target's picks
         if (tr) |t| {
@@ -346,7 +383,7 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
         final.commit();
         cbs[round % 4] = final;
         round += 1;
-        if (round < 2) continue;
+        if (!cpu_ple and round < 2) continue;
         const prev = cbs[done % 4].?;
         prev.wait();
         cbs[done % 4] = null;
@@ -461,9 +498,17 @@ fn logRounds(kept_by: *const [2][MAXR + 1][MAXR + 1]u32) void {
 }
 
 pub fn handOver(e: *Engine, h: *Handoff, round: usize, cache: usize) !void {
-    // kept states are in place: the last window replayed the rows `cache` counts, and its own rows stayed outside them
-    if ((round - 1) % 2 == 1) {
-        const n = PLE_TAIL * WIDE * 2;
+    const n = PLE_TAIL * WIDE * 2;
+    if (e.m.ple.fitq != null and round > 0) {
+        // Non-pipelined FITQ rounds have not launched round + 1: flush the last round's kept states and n-gram tail.
+        const cb = e.r.queue.commandBuffer();
+        e.r.begin(cb, .serial);
+        e.statesCopy(true);
+        e.r.copyKept(e.cins[(round - 1) % 2], e.cins[round % 2], PLE_TAIL * WIDE / 2, WIDE / 2, 0, 0, 1, 0);
+        try e.m.finish(cb);
+        if (round % 2 == 1) @memcpy(e.cins[0].b.contents()[e.cins[0].off..][0..n], e.cins[1].b.contents()[e.cins[1].off..][0..n]);
+    } else if ((round - 1) % 2 == 1) {
+        // kept states are in place: the last window replayed `cache` rows, its own rows outside them
         @memcpy(e.cins[0].b.contents()[e.cins[0].off..][0..n], e.cins[1].b.contents()[e.cins[1].off..][0..n]);
     }
     h.* = .{ .yielded = true, .cache = cache };

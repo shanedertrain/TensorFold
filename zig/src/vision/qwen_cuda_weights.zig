@@ -38,12 +38,26 @@ const Reader = struct {
         return sink.put(tn.bytes);
     }
 
-    /// A linear's weight as bf16: stored so, or ModelOpt's MXFP8 or NVFP4 planes and scales decoded on the host.
+    /// A linear's weight as bf16: stored so, FITQ int8row decoded on load, or ModelOpt MXFP8/NVFP4 decoded on host.
     fn linear(r: *Reader, gpa: std.mem.Allocator, sink: anytype, name: []const u8, shape: [2]usize) !u64 {
         const n = shape[0];
         const k = shape[1];
         var buf: [96]u8 = undefined;
         const full = try std.fmt.bufPrint(&buf, "{s}{s}", .{ r.prefix, name });
+        if (r.ck.records != null) {
+            const rec = try r.ck.record(full);
+            if (rec.kind == .int8row) {
+                if (rec.rank != 2 or rec.shape[0] != n or rec.shape[1] != k or rec.parts.u8.len != n * k or rec.parts.scale.len != 2 * n)
+                    return refuseFitq(full);
+                const out = try gpa.alloc(u16, n * k);
+                defer gpa.free(out);
+                dequant.int8Row(out, rec.parts.u8, rec.parts.scale, n, k);
+                return sink.put(std.mem.sliceAsBytes(out));
+            }
+            if (rec.kind != .exact or rec.dtype != .bf16 or rec.rank != 2 or rec.shape[0] != n or rec.shape[1] != k)
+                return refuseFitq(full);
+            return sink.put(rec.parts.data);
+        }
         const stored = try r.ck.get(full);
         const kind: dequant.Kind = switch (stored.dtype) {
             .f8_e4m3 => .mxfp8,
@@ -83,6 +97,11 @@ const Reader = struct {
         return error.UnexpectedTensor;
     }
 
+    fn refuseFitq(name: []const u8) error{UnexpectedTensor} {
+        std.log.err("{s}: not a FITQ exact BF16 or int8row vision linear of the tower's shape", .{name});
+        return error.UnexpectedTensor;
+    }
+
     fn copy(r: *Reader, gpa: std.mem.Allocator, c: anytype, sink: anytype) !void {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
@@ -101,7 +120,7 @@ const Reader = struct {
             sink.patch_w = try sink.put(std.mem.sliceAsBytes(host));
         }
         sink.patch_b = try r.get(sink, "patch_embed.proj.bias", &.{hidden});
-        sink.pos = try r.get(sink, "pos_embed.weight", &.{ grid_side * grid_side, hidden });
+        sink.pos = try r.linear(gpa, sink, "pos_embed.weight", .{ grid_side * grid_side, hidden });
         for (sink.blocks[0..c.depth], 0..) |*b, i| {
             const shapes = .{
                 .{ "norm1_w", "norm1.weight", .{hidden} },                        .{ "norm1_b", "norm1.bias", .{hidden} },

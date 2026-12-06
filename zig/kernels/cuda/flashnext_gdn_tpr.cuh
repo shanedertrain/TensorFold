@@ -1,7 +1,4 @@
-// fn_gdn_rows' chain, a block a value head, TPR threads a state row, warp_sum's tree in the thread (same bits).
-#ifndef KREG
-#define KREG 0
-#endif
+// fn_gdn_rows' chain over a contiguous range of a layer's NV x DV state rows a block, TPR threads a state row
 namespace gdn_tpr {
 constexpr int DK = 128, DV = 128;
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -11,11 +8,9 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src));
 }
-template <int STEPS> struct Stage {
-    static constexpr int ROW = (DK + DK + DV) * 4 + 16;
-    static constexpr int BYTES = STEPS * ROW;
-};
-// warp_sum's tree over the 32 lane partials x[l'] (lane l = l' TPR + t): in-thread levels, then the threads' xor levels
+// a step's staged row: k of slots 0 and 1 (the range's one or two value heads' key heads), q of both, room for DV
+constexpr int ROW = 4 * DK * 4 + DV * 4 + 16;
+// warp_sum's tree over the 32 lane partials x[l'] (lane l = l' TPR + t): in-thread levels, then the threads' xor
 template <int TPR>
 __device__ __forceinline__ float tree(float (&x)[32 / TPR]) {
 #pragma unroll
@@ -27,31 +22,41 @@ __device__ __forceinline__ float tree(float (&x)[32 / TPR]) {
     for (int m = TPR / 2; m >= 1; m >>= 1) r = r + __shfl_xor_sync(0xffffffffu, r, m);
     return r;
 }
-// NK key and NV value heads (a layer's 16 and 48, or one rank's 8 and 24), TPR threads a state row, STEPS rows a stage
-template <int NK, int NV, int TPR, int STEPS>
+// NK key and NV value heads (a layer's 16 and 48, or one rank's 8 and 24), TPR threads a state row, STEPS rows a
+template <int NK, int NV, int TPR, int STEPS, bool ST16>
 __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
                                       const float* __restrict__ gb, const float* state_in, float* state_out, int rows,
-                                      float* __restrict__ ys_out) {
-    using S = Stage<STEPS>;
-    constexpr int L = 32 / TPR;                           // the lanes a thread holds
+                                      float* __restrict__ ys_out, int range) {
+    constexpr int L = 32 / TPR;            // the lanes a thread holds
+    constexpr int UN = DK + DV / 4 + 2;  // 16-byte copies a step: k, q of both slots, room for v; 8-byte g, beta of
     extern __shared__ __align__(16) unsigned char smem[];
-    const int hv = blockIdx.x, hk = hv / (NV / NK), row = threadIdx.x / TPR, t = threadIdx.x % TPR;
-    const size_t sbase = (size_t)hv * DV * DK + (size_t)row * DK;
+    const int vu = range / 4;
+    const int fr0 = blockIdx.x * range, fr1 = min(fr0 + range, NV * DV), hv0 = fr0 / DV, hv1 = (fr1 - 1) / DV;
+    const int lrow = threadIdx.x / TPR, t = threadIdx.x % TPR;
+    const bool live = lrow < range && fr0 + lrow < fr1;   // past the range's end: its last row again, not stored
+    const int frow = live ? fr0 + lrow : fr1 - 1, j = frow / DV - hv0;
+    const size_t sbase = (size_t)frow * DK;
     float s[L][4];
 #pragma unroll
     for (int l = 0; l < L; ++l)
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[l][i] = state_in[sbase + (l * TPR + t) * 4 + i];
     auto load = [&](int buf, int r0) {
-        unsigned char* base = smem + buf * S::BYTES;
+        unsigned char* base = smem + buf * STEPS * ROW;
         const int n = min(STEPS, rows - r0);
-        for (int c = threadIdx.x; c < n * 97; c += blockDim.x) {
-            const int r = c / 97, u = c % 97, rr = r0 + r;
-            unsigned char* d = base + r * S::ROW;
-            if (u < 32) cp16(d + u * 16, kn + ((size_t)rr * NK + hk) * DK + u * 4);
-            else if (u < 64) cp16(d + DK * 4 + (u - 32) * 16, qn + ((size_t)rr * NK + hk) * DK + (u - 32) * 4);
-            else if (u < 96) cp16(d + 2 * DK * 4 + (u - 64) * 16, v + (size_t)rr * NV * DV + hv * DV + (u - 64) * 4);
-            else cp8(d + (2 * DK + DV) * 4, gb + ((size_t)rr * NV + hv) * 2);
+        for (int c = threadIdx.x; c < n * UN; c += blockDim.x) {
+            const int r = c / UN, u = c % UN, rr = r0 + r;
+            unsigned char* d = base + r * ROW;
+            if (u < DK) {   // k slot 0, k slot 1, q slot 0, q slot 1: 32 copies each
+                const int which = u >> 5, hk = ((which & 1) ? hv1 : hv0) / (NV / NK);
+                cp16(d + which * DK * 4 + (u & 31) * 16, (which < 2 ? kn : qn) + ((size_t)rr * NK + hk) * DK + (u & 31) * 4);
+            } else if (u < DK + DV / 4) {
+                // v's columns from fr0, clamped to the row's last 16 bytes: the last block's range is short (12 of
+                if (u - DK < vu) cp16(d + 4 * DK * 4 + (u - DK) * 16, v + (size_t)rr * NV * DV + min(fr0 + (u - DK) * 4, NV * DV - 4));
+            } else {
+                const int slot = u - DK - DV / 4;
+                cp8(d + 4 * DK * 4 + DV * 4 + slot * 8, gb + ((size_t)rr * NV + (slot ? hv1 : hv0)) * 2);
+            }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -65,19 +70,19 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads();
-        const unsigned char* base = smem + (bi & 1) * S::BYTES;
+        const unsigned char* base = smem + (bi & 1) * STEPS * ROW;
         const int r0 = bi * STEPS, n = min(STEPS, rows - r0);
         for (int rr = 0; rr < n; ++rr) {
-            const unsigned char* d = base + rr * S::ROW;
-            const float vv = reinterpret_cast<const float*>(d + 2 * DK * 4)[row];
-            const float2 gbv = *reinterpret_cast<const float2*>(d + (2 * DK + DV) * 4);
+            const unsigned char* d = base + rr * ROW;
+            const unsigned char* kd = d + j * DK * 4;
+            const unsigned char* qd = d + (2 + j) * DK * 4;
+            const float vv = reinterpret_cast<const float*>(d + 4 * DK * 4)[frow - fr0];
+            const float2 gbv = *reinterpret_cast<const float2*>(d + 4 * DK * 4 + DV * 4 + j * 8);
             const float g = gbv.x, beta = gbv.y;
             float x[L];
-            float4 kr[KREG ? L : 1];
 #pragma unroll
             for (int l = 0; l < L; ++l) {
-                const float4 k4 = *reinterpret_cast<const float4*>(d + (l * TPR + t) * 16);
-                if (KREG) kr[KREG ? l : 0] = k4;
+                const float4 k4 = *reinterpret_cast<const float4*>(kd + (l * TPR + t) * 16);
                 const float kk[4] = {k4.x, k4.y, k4.z, k4.w};
                 float kv = 0.0f;
 #pragma unroll
@@ -91,8 +96,8 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
             const float delta = (vv - kv) * beta;
 #pragma unroll
             for (int l = 0; l < L; ++l) {
-                const float4 k4 = KREG ? kr[KREG ? l : 0] : *reinterpret_cast<const float4*>(d + (l * TPR + t) * 16);
-                const float4 q4 = *reinterpret_cast<const float4*>(d + DK * 4 + (l * TPR + t) * 16);
+                const float4 k4 = *reinterpret_cast<const float4*>(kd + (l * TPR + t) * 16);
+                const float4 q4 = *reinterpret_cast<const float4*>(qd + (l * TPR + t) * 16);
                 const float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
                 float o = 0.0f;
 #pragma unroll
@@ -103,27 +108,52 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
                 x[l] = o;
             }
             const float o = bf(tree<TPR>(x));
-            if (t == 0) ys_out[((size_t)(r0 + rr) * NV + hv) * DV + row] = o;
+            if (live && t == 0) ys_out[(size_t)(r0 + rr) * NV * DV + frow] = o;
         }
         __syncthreads();
     }
+    if (live) {
 #pragma unroll
-    for (int l = 0; l < L; ++l)
+        for (int l = 0; l < L; ++l) {
+            if (ST16) {
+                *reinterpret_cast<float4*>(state_out + sbase + (l * TPR + t) * 4) = make_float4(s[l][0], s[l][1], s[l][2], s[l][3]);
+            } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+                for (int i = 0; i < 4; ++i) state_out[sbase + (l * TPR + t) * 4 + i] = s[l][i];
+            }
+        }
+    }
 }
 }  // namespace gdn_tpr
 
-// The prompt chain on two threads a state row (gdn_tpr): fn_gdn_rows_to's bits, state_in == state_out in place.
-extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr(const float* qn, const float* kn, const float* v,
-                                                                 const float* gb, const float* state_in, float* state_out,
-                                                                 int rows, float* ys_out) {
-    gdn_tpr::chain<16, 48, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+// The prompt chain on four threads a state row, a contiguous range of the layer's 48 x 128 state rows a block, the
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr(const float* qn, const float* kn, const float* v,
+                                                                              const float* gb, const float* state_in,
+                                                                              float* state_out, int rows, float* ys_out,
+                                                                              int range) {
+    gdn_tpr::chain<16, 48, 4, 16, false>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 // fn_gdn_chain_tpr on one rank's 8 key and 24 value heads.
-extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8(const float* qn, const float* kn, const float* v,
-                                                                    const float* gb, const float* state_in,
-                                                                    float* state_out, int rows, float* ys_out) {
-    gdn_tpr::chain<8, 24, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_h8(const float* qn, const float* kn, const float* v,
+                                                                                 const float* gb, const float* state_in,
+                                                                                 float* state_out, int rows, float* ys_out,
+                                                                                 int range) {
+    gdn_tpr::chain<8, 24, 4, 16, false>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+// fn_gdn_chain_tpr with 16-byte state stores, where cuda_batch_state.chainTprShort says.
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short(const float* qn, const float* kn, const float* v,
+                                                                                    const float* gb, const float* state_in,
+                                                                                    float* state_out, int rows, float* ys_out,
+                                                                                    int range) {
+    gdn_tpr::chain<16, 48, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+}
+
+// fn_gdn_chain_tpr_short on one rank's 8 key and 24 value heads.
+extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_short_h8(const float* qn, const float* kn, const float* v,
+                                                                                       const float* gb, const float* state_in,
+                                                                                       float* state_out, int rows, float* ys_out,
+                                                                                       int range) {
+    gdn_tpr::chain<8, 24, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }

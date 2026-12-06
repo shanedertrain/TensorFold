@@ -9,6 +9,9 @@ pub const batch = @import("cuda_batch.zig");
 const fb = @import("cuda_fn_back.zig");
 const pocket = @import("cuda_pocket.zig");
 const chunks = @import("cuda_chunk.zig");
+const fitq_proj = @import("cuda_fitq_proj.zig");
+const kits = @import("cuda_engine_kits.zig");
+const ahead = @import("cuda_load_ahead.zig");
 const layers_n = weights.layers_n;
 const linear_n = weights.linear_n;
 const attn_n = weights.attn_n;
@@ -31,11 +34,8 @@ const HcW = weights.HcW;
 const promote = weights.promote;
 const asF32 = weights.asF32;
 const uploadQ4 = weights.uploadQ4;
-const join3 = weights.join3;
 const loadHc = weights.loadHc;
-const stitch = weights.stitch;
 const Layer = load.Layer;
-const loadLayer = load.loadLayer;
 pub fn argmax(raw: []const u8) u32 {
     var best = promote(std.mem.readInt(u16, raw[0..2], .little));
     var at: usize = 0;
@@ -68,7 +68,7 @@ pub fn zeros(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
     return made(cuda.DeviceBuffer, gpa, n, Zeroed{ .driver = driver, .stream = stream, .len = len });
 }
 /// `n` buffers from `src.make`, each through `src.fill`; on a failure every buffer made so far is freed, the last too.
-fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
+pub fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
     const out = try gpa.alloc(B, n);
     var held: usize = 0;
     errdefer {
@@ -86,13 +86,28 @@ fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
 pub const vocabulary: usize = vocab;
 /// Prompt plus reply tokens a sequence can hold: the model's window.
 pub const max_tokens: usize = weights.window;
-/// A stream's device bytes at a rank's heads (cuda_seq_bytes.zig).
+/// A stream's device bytes at a rank's heads (cuda_seq_bytes.zig), with kv8's attention rows when --kv-cache fp8.
 const sizes = @import("cuda_seq_bytes.zig");
-pub const seqBytes = sizes.seqBytes;
-pub const seqBytesPaged = sizes.seqBytesPaged;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
+/// --kv-cache fp8: attention caches hold kv8 rows, not bf16; set once by the family's open before anything is sized.
+pub var kv8: bool = false;
+/// One position's keys (or values) in one attention layer: bf16, or kv8's int8 codes and an fp16 scale a 32.
+pub fn kvRowBytes() usize {
+    const kv = weights.kv_heads * weights.head_dim;
+    return if (kv8) kv + kv / 32 * 2 else kv * 2;
+}
+/// kv8-aware sizes and the fresh-cache builder (cuda_seq_parts.zig).
+const seq_parts = @import("cuda_seq_parts.zig");
+pub const kvBytes = seq_parts.kvBytes;
+pub const seqBytes = seq_parts.seqBytes;
+pub const seqBytesPaged = seq_parts.seqBytesPaged;
+pub const freshSeq = seq_parts.freshSeq;
 const round_graph = @import("cuda_round_graph.zig");
+const lockstep = @import("cuda_lockstep.zig");
+const window_graph = @import("cuda_window_graph.zig");
+const round_argmax = @import("cuda_round_argmax.zig");
+const ple_device = @import("cuda_ple_device.zig");
 const pages = @import("cuda_pages.zig");
 /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
 pub const Engine = struct {
@@ -111,6 +126,8 @@ pub const Engine = struct {
     batch_k: batch.Kernels,
     /// The n-gram table, open for the engine's life (the batched pass gathers its rows from it).
     ngram: ple.Ngram,
+    /// The n-gram table mapped for the card (TF_FLASHNEXT_DEVICE_NGRAM; at two ranks each process maps the host's one
+    ngram_dev: ?ple_device.Table = null,
     /// The pass's scratch, grown to the widest chunk run.
     batch_s: ?batch.Scratch = null,
     /// Block scores for the sparse rows of an attention block, grown to the longest sequence's need.
@@ -125,12 +142,29 @@ pub const Engine = struct {
     graphs: @import("cuda_window_graph.zig").Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
     image_factory: ?*@import("cuda_images.zig").Vision = null,
     collective: ?*@import("cuda_collective.zig").Collective = null,
+    /// Two cards split by heads (FITQ files, --tp 2): this rank's exchanges (cuda_tp2.zig), owned here; null otherwise.
+    tp2: ?*@import("cuda_tp2.zig").Tp2 = null,
+    /// Two cards' second prompt scratch and the halves' exchange stream (cuda_tp2_halves.zig), made with the first
+    halves: ?batch.Scratch = null,
+    halves_side: ?@import("cuda_tp2.zig").Side = null,
+    /// At two ranks: the session's graph lockstep (rank 0 decides each graph action, rank 1 applies it; cuda_lockstep).
+    lockstep: ?*@import("cuda_lockstep.zig").Lockstep = null,
     /// Each layer's Living Weights pocket, from a taught folder's shards or the learner: every pass adds it.
     pockets: pocket.Pockets = .{},
     /// During a round of taught and untaught streams: its rows' pocket scales (0 on an untaught row); 0: none.
     taught_rows: u64 = 0,
     /// The routing and shared widths config.json selects (cuda_widths.zig); the scratch is sized and laid out by them.
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
+    /// A FITQ folder's kernels, uploads and the pass's planned tables (null: affine, ModelOpt or BF16 weights).
+    fitq: ?*fitq_proj.Kit = null,
+    /// A FITQ engine's loaded MTP head (set by mtp.Head before the first reserve), planned beside the trunk's calls.
+    mtp_plan: ?@import("cuda_fitq_pass.zig").Head = null,
+    /// TF_FLASHNEXT_DEVICE_ARGMAX, read at load: a round asked for ids takes them from the card (cuda_round_argmax.zig)
+    device_argmax: bool = false,
+    /// fn_round_argmax and its ids' buffers, loaded with the first round that asks for ids.
+    round_ids: ?round_argmax.Ids = null,
+    /// Staged rollback running asynchronously on `batch_s.side.stream`; joined before any next stream pass.
+    rollback_pending: bool = false,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -150,48 +184,43 @@ pub const Engine = struct {
         e.stream = stream;
         e.n_layers = 0;
         e.collective = null;
+        e.tp2 = null;
+        e.halves = null;
+        e.halves_side = null;
+        e.lockstep = null;
         e.image_factory = null;
         e.round_graph = .{};
         e.graphs = .{};
+        e.mtp_plan = null;
+        e.device_argmax = round_argmax.on();
+        e.round_ids = null;
+        e.rollback_pending = false;
+        e.ngram_dev = null;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
         e.model_dir = try gpa.dupe(u8, model_dir);
         errdefer gpa.free(e.model_dir);
         e.store = try Store.open(gpa, io, e.model_dir);
         errdefer e.store.deinit();
         e.widths = try @import("cuda_config.zig").widthsIn(gpa, io, e.model_dir);
+        var steps = ahead.Steps.begin(gpa, io, &e.store); // layer records read ahead of the loader; each stage's second
+        defer steps.abort();
+        e.store.keep_cache = try ahead.Steps.keep(driver); // the file stays in the page cache (TF_FLASHNEXT_LOAD_CACHE)
         try e.store.detectNorms();
-        const weight = try e.store.tensor(embed.weight_name);
-        if (weight.dtype == .bf16) {
-            e.table = try embed.Table.uploadDense(driver, weight);
-        } else if (weight.dtype == .u32 and weight.rank == 2 and weight.dim(1) == dims / 4) {
-            e.table = try @import("cuda_tfq3.zig").uploadEmbedMlx8(gpa, driver, &e.store);
-        } else {
-            const scales = try e.store.tensor(embed.scales_name);
-            const biases = try e.store.tensor(embed.biases_name);
-            e.table = try embed.Table.upload(driver, weight, scales, biases);
-        }
+        // a FITQ folder: its kits, the n-gram table mapped now and warmed while the layers load (each rank its share)
+        const early = try kits.open(e, world);
+        steps.stage("kits (kernels, n-gram table mapped)");
+        errdefer if (early) e.ngram.deinit();
+        errdefer kits.free(e);
+        const up = if (e.fitq) |k| &k.up else null;
+        e.table = try embed.Table.load(driver, &e.store, vocab, dims);
         errdefer e.table.deinit();
         e.eos = try ple.eosOf(gpa, io, e.model_dir);
-        e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
+        const fl = @import("cuda_fitq_load.zig");
+        e.mixer = if (up) |u| try fl.hc(gpa, driver, u, &e.store, fl.final_mixer, false) else try loadHc(gpa, driver, &e.store, fl.final_mixer, false);
         errdefer e.mixer.free();
-        const head_tensor = try e.store.tensor("language_model.lm_head.weight");
-        if (head_tensor.dtype == .bf16) {
-            if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
-        } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
-            if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
-            e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
-        } else {
-            if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
-            var buf: [80]u8 = undefined;
-            const head_w = try join3(gpa, &e.store, &buf, "language_model.lm_head", "");
-            defer gpa.free(head_w.w);
-            defer gpa.free(head_w.s);
-            defer gpa.free(head_w.b);
-            if (head_w.w.len != vocab * (dims / 8) * 4) return error.UnexpectedTensor;
-            e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
-        }
+        e.head_q = try @import("cuda_head.zig").load(gpa, driver, &e.store, world, rank, up);
         errdefer e.head_q.free();
+        steps.prologueDone();
         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
         defer pack_mod.unload();
         const pack_fn = try pack_mod.function(weights.pack_symbol);
@@ -203,12 +232,13 @@ pub const Engine = struct {
         for (0..layers_n) |i| {
             const cap = fb.max_pocket * dims;
             var pk: load.Pocket = .{ .gate = rows[0..cap], .up = rows[cap..][0..cap], .down = rows[2 * cap ..][0..cap] };
-            e.layers[i] = try load.loadLayerRank(gpa, driver, stream, &e.store, pack_fn, i, world, rank, &pk);
+            e.layers[i] = try load.loadLayerRank(gpa, driver, stream, &e.store, pack_fn, i, world, rank, &pk, e.fitq);
             e.n_layers += 1;
             if (e.layers[i].native_experts) |ne| if (ne.shared_width != e.widths.shared) {
                 std.log.err("flashnext: layer {d}'s shared expert has {d} rows; config.json's shared_expert_intermediate_size is {d}", .{ i, ne.shared_width, e.widths.shared });
                 return error.UnexpectedTensor;
             };
+            steps.layerDone(i);
             std.log.info("flashnext: rank {d}/{d} loaded layer {d}/{d}", .{ rank + 1, world, i + 1, layers_n });
             if (pk.n == 0) continue;
             const used = pocket.usedOf(pk.up, pk.n);
@@ -218,13 +248,26 @@ pub const Engine = struct {
         e.heads = e.layers[0].heads;
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
+        if (e.fitq) |k| try ahead.finishUploads(k); // the layers' queued transfers and repacks done (a failure shows he
+        steps.end();
+        const cached = ahead.resident(gpa, &e.store);
         e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
-        e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
-        errdefer e.ngram.deinit();
+        if (e.fitq) |k| k.up.dropStage();
+        ahead.logResident(gpa, &e.store, cached);
+        if (!early) e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
+        errdefer if (!early) e.ngram.deinit();
+        try e.ngram.settle();
+        if (ple_device.on()) {
+            ple_device.holdNote(world, &e.ngram);
+            e.ngram_dev = try ple_device.Table.open(driver, io, &e.ngram);
+        }
+        errdefer if (e.ngram_dev) |*x| x.deinit();
+        steps.stage("n-gram table settled, card mapping");
         e.batch_k = try batch.Kernels.load(driver);
         errdefer e.batch_k.deinit();
         if (@import("cuda_tfq3.zig").isTfq3(gpa, io, e.model_dir)) try e.batch_k.loadTfq3(driver);
         e.batch_k.native_lane.fuse_split_n = fuse_split_n;
+        e.batch_k.fitq = e.fitq;
         e.batch_s = null;
         e.scores = null;
         e.chunk = chunk;
@@ -234,17 +277,34 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.round_graph.clear();
+        if (e.halves_side) |*x| {
+            cuda.completion.drain(e.driver, x.stream, "Flash Next prompt halves' exchanges did not drain before release");
+            x.deinit();
+            e.halves_side = null;
+        }
+        if (e.tp2) |t| {
+            cuda.completion.drain(e.driver, e.stream.*, "Flash Next two-card work did not drain before the exchange closed");
+            t.destroy(e.gpa);
+            e.tp2 = null;
+        }
         e.graphs.clear(e.gpa);
         e.pockets.deinit();
-        if (e.batch_s) |*bs| bs.free(e.gpa);
+        if (e.batch_s) |*bs| {
+            if (e.rollback_pending) if (bs.side) |sd| cuda.completion.drain(e.driver, sd.stream, "Flash Next rollback did not drain before release");
+            bs.free(e.gpa);
+        }
+        if (e.halves) |*hs| hs.free(e.gpa);
         if (e.scores) |*b| b.free();
+        if (e.round_ids) |*x| x.deinit();
         e.batch_k.deinit();
+        if (e.ngram_dev) |*x| x.deinit(); // unmapped before the table it maps
         e.ngram.deinit();
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
         e.head_q.free();
         e.mixer.free();
         e.table.deinit();
         e.store.deinit();
+        kits.free(e);
         e.gpa.free(e.model_dir);
         e.gpa.destroy(e);
     }
@@ -280,7 +340,7 @@ pub const Engine = struct {
     /// The resident weights a pass reads, with the taught layers' pockets.
     pub fn model(e: *Engine) batch.Model {
         const m = e.pockets.mask();
-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+        return .{ .table = e.table.view(), .collective = e.collective, .tp2 = e.tp2, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .ngram_dev = if (e.ngram_dev) |*x| x else null, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
     }
 
     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -299,46 +359,15 @@ pub const Engine = struct {
 
     /// A fresh cache whose attention caches are `given` pages (owned by the cache from here), else contiguous.
     pub fn newSeqOn(e: *Engine, cap: usize, given: ?pages.Paged) !Seq {
-        var paged = given;
-        errdefer if (paged) |*p| p.deinit(e.gpa);
-        e.round_graph.clear();
-        if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
-        _ = try seqBytesPaged(cap, if (paged) |p| p.tokens else 0, e.heads);
-        var seq: Seq = .{
-            .gen = @import("cuda_window_graph.zig").nextGen(),
-            .stream = e.stream.*,
-            .heads = e.heads,
-            .paged = paged,
-            .conv = &.{},
-            .state = &.{},
-            .kc = &.{},
-            .vc = &.{},
-            .ikc = &.{},
-            .pooled = &.{},
-            .tail = .{ .d = e.driver, .ptr = 0, .len = 0 },
-            .history = .{ e.eos, e.eos },
-            .fed = 0,
-            .logits = &.{},
-            .cap = cap,
-        };
-        paged = null; // seq owns the pages from here
-        // One rollback owns every published array, and drains before releasing any destination.
-        errdefer seq.deinit(e.gpa);
-        seq.logits = try e.gpa.alloc(u8, vocab * 2);
-        seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
-        seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
-        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
-        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
-        seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
-        try seq.tail.fill8(0, e.stream.handle);
-        return seq;
+        // with graph reuse a step key holds every buffer, not the sequence: a new sequence keeps the held step graphs
+        if (!window_graph.reuseSetting()) e.round_graph.clear();
+        return seq_parts.seqOn(e.gpa, e.driver, e.stream.*, e.eos, cap, given, e.heads);
     }
 
     /// A pool lane's cache made fresh for its next stream: zero states and tail, nothing fed, `cap` rows.
     pub fn clearSeq(e: *Engine, s: *Seq, cap: usize) !void {
-        e.round_graph.clear();
+        try e.joinRollback();
+        if (!window_graph.reuseSetting()) e.round_graph.clear();
         for (s.conv) |b| try b.fill8(0, e.stream.handle);
         for (s.state) |b| try b.fill8(0, e.stream.handle);
         try s.tail.fill8(0, e.stream.handle);
@@ -348,14 +377,55 @@ pub const Engine = struct {
         s.untaught = false;
     }
 
+    /// Graphs at all here: on one GPU, or at two ranks when the step's exchanges are graph nodes (never over NCCL).
+    pub fn graphable(e: *const Engine) bool {
+        return !e.ranked() or e.capturable();
+    }
+
+    /// The ranks' frame out before this pass's first launch (rank 0; a no-op elsewhere and once sent): rank 1's
+    pub fn lockGo(e: *Engine) !void {
+        if (e.lockstep) |l| try l.go();
+    }
+
+    /// Step graphs on undrafted rounds (cuda_round_graph.zig): no pockets; at two ranks only over a capturable exchange
+    pub fn roundGraphs(e: *const Engine) bool {
+        return e.pockets.mask() == 0 and (e.layers[0].dense_cut == null or e.capturable()) and round_graph.on(if (e.ranked()) 2 else 1, e.capturable());
+    }
+
+    /// A rank of two: NCCL's (ModelOpt) or the two-card split's (FITQ); its step graphs follow round_graph.on(2).
+    pub fn ranked(e: *const Engine) bool {
+        return e.collective != null or e.tp2 != null;
+    }
+
+    /// The step's exchanges are graph nodes on this rank's stream: the two-card split's mailbox calls are; NCCL's
+    pub fn capturable(e: *const Engine) bool {
+        return e.tp2 != null and e.collective == null;
+    }
+
+    /// A step key's pass-wide words: the scratch's rows, the block scores and the scores' rows.
+    pub fn keyPass(e: *Engine, s: *const batch.Scratch, scores: u64, out: u64) !void {
+        try e.round_graph.word(s.ids);
+        try e.round_graph.word(s.cap);
+        try e.round_graph.word(scores);
+        try e.round_graph.word(out);
+    }
+
     /// Run `ids` on from `seq.fed` and leave the next token's scores in `seq.logits`.
     pub fn predict(e: *Engine, comptime Tri: type, tri: Tri, seq: *Seq, ids: []const u32) !void {
         return e.forward(Tri, tri, seq, ids, .{});
     }
 
+    /// Orders `e.stream` after any async staged rollback on `batch_s.side.stream`.
+    pub fn joinRollback(e: *Engine) !void {
+        if (!e.rollback_pending) return;
+        e.rollback_pending = false;
+        if (e.batch_s) |*bs| if (bs.side) |sd| try e.stream.wait(sd.join);
+    }
     pub fn complete(e: *Engine) !void {
+        try e.joinRollback();
         if (e.collective) |c| return c.finish(e.stream.*);
         try e.stream.synchronize();
+        if (e.tp2) |t| try t.check();
     }
 
     /// Block scores for a `cap`-token sequence's chunks of up to `rows` rows, reallocated only to grow.
@@ -363,6 +433,7 @@ pub const Engine = struct {
         const need = batch.scoreBytes(cap, rows);
         if (e.scores) |*b| {
             if (b.len >= need) return b.ptr;
+            try e.outsideCapture();
             try e.complete();
             e.round_graph.clear();
             e.graphs.clear(e.gpa);
@@ -373,15 +444,33 @@ pub const Engine = struct {
         return e.scores.?.ptr;
     }
 
+    /// A graph's buffers are made before its capture, never inside one (a realloc would leave held graphs on freed
+    fn outsideCapture(e: *Engine) !void {
+        if (try cuda.graph.captureStatus(e.stream.*) != .none) return error.AllocInsideCapture;
+    }
+
     /// The pass's rows as admitted: the scratch's own capacity, so a caller can price its requests without growing it.
     pub fn admittedRows(e: *Engine) usize {
         return if (e.batch_s) |*bs| bs.cap else 0;
+    }
+
+    /// The pass's scratch, its block scores and the FITQ kits' row buffers released: a load's trial of a wider pass
+    pub fn dropScratch(e: *Engine) !void {
+        try e.complete();
+        e.round_graph.clear();
+        e.graphs.clear(e.gpa);
+        if (e.batch_s) |*bs| bs.free(e.gpa);
+        e.batch_s = null;
+        if (e.scores) |*b| b.free();
+        e.scores = null;
+        if (e.fitq) |k| k.release(e.gpa);
     }
 
     /// Scratch for chunks of `rows` rows, reallocated only to grow.
     pub fn reserve(e: *Engine, rows: usize) !*batch.Scratch {
         if (e.batch_s) |*bs| {
             if (bs.cap >= rows) return bs;
+            try e.outsideCapture();
             try e.complete();
             e.round_graph.clear();
             e.graphs.clear(e.gpa);
@@ -391,14 +480,60 @@ pub const Engine = struct {
         // head_local: the draft head's lanes on one GPU, a pass's rows split; native_part only where the lane reduces
         const parts = @import("cuda_batch_state.zig");
         const z: parts.Sizes = .{ .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters, .slots = e.widths.slots(), .shared = e.widths.shared };
-        e.batch_s = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
+        var s = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
+        errdefer s.free(e.gpa);
+        // FITQ segment tables name the scratch's rows: once a scratch, never inside a graph
+        try kits.prepare(e, &s);
+        e.batch_s = s;
         return &e.batch_s.?;
+    }
+
+    /// Two cards' prompt halves (cuda_tp2_halves.zig): the pass scratch and a second one, each of `rows` rows at
+    pub fn reserveHalves(e: *Engine, rows: usize) ![2]*batch.Scratch {
+        const a = try e.reserve(rows);
+        if (e.halves) |*b| if (b.cap >= rows) return .{ a, b };
+        try e.complete();
+        e.round_graph.clear();
+        e.graphs.clear(e.gpa);
+        if (e.halves) |*b| b.free(e.gpa);
+        e.halves = null;
+        const parts = @import("cuda_batch_state.zig");
+        const z: parts.Sizes = .{ .head_rows = parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters };
+        e.halves = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
+        kits.prepare(e, a) catch |err| {
+            e.halves.?.free(e.gpa);
+            e.halves = null;
+            return err;
+        };
+        std.log.info("flashnext TP2: prompt chunks run as two halves of up to {d} rows, exchanges overlapped", .{rows});
+        return .{ a, &e.halves.? };
+    }
+
+    /// The halves' exchange stream and events, made once.
+    pub fn halvesSide(e: *Engine) !*@import("cuda_tp2.zig").Side {
+        if (e.halves_side == null) e.halves_side = try @import("cuda_tp2.zig").Side.init(e.driver);
+        return &e.halves_side.?;
+    }
+
+    /// A FITQ engine's MTP head planned beside the trunk (a scratch made before it is planned again); others: no-op.
+    pub fn planHead(e: *Engine, head: @import("cuda_fitq_pass.zig").Head) !void {
+        if (e.fitq == null) return;
+        e.mtp_plan = head;
+        errdefer e.mtp_plan = null;
+        const s = if (e.batch_s) |*bs| bs else return;
+        try e.complete();
+        e.round_graph.clear();
+        e.graphs.clear(e.gpa);
+        try kits.prepare(e, s);
     }
 
     /// The batched pass over `ids` from `seq.fed` in chunks of at most `chunk` rows; a window's hooks take one chunk.
     pub fn forward(e: *Engine, comptime Tri: type, tri: Tri, seq: *Seq, ids: []const u32, hooks: batch.Hooks) !void {
+        try e.joinRollback();
         if (ids.len == 0 or seq.fed + ids.len > seq.cap) return error.UnexpectedTensor;
         if ((hooks.keep != null or hooks.logits == .all) and ids.len > e.chunk) return error.UnexpectedTensor;
+        const halves = @import("cuda_tp2_halves.zig");
+        if (halves.fits(e, seq, ids.len, hooks)) return halves.forward(e, Tri, tri, seq, ids, hooks);
         const s = try e.reserve(@min(ids.len, e.chunk));
         const scores = try e.reserveScores(seq.cap, s.cap);
         var p: batch.Pass(Tri) = .{
@@ -414,6 +549,7 @@ pub const Engine = struct {
         };
         if (try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
         if (hooks.tail) |t| try t.first(e.stream.*);
+        try e.lockGo();
         var at: usize = 0;
         while (at < ids.len) {
             const n = @min(s.cap, ids.len - at);
@@ -431,161 +567,33 @@ pub const Engine = struct {
     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
     pub const Window = @import("cuda_prompt_windows.zig").Window;
     pub const windows = @import("cuda_prompt_windows.zig").windows;
+    pub const windowsPick = @import("cuda_prompt_windows.zig").windowsPick;
+    pub const windowsHead = @import("cuda_prompt_windows.zig").windowsHead;
+    /// Several streams' prompt chunks in one shared pass (cuda_prompt_share.zig).
+    pub const PromptPart = @import("cuda_prompt_share.zig").Part;
+    pub const sharedPrompt = @import("cuda_prompt_share.zig").run;
 
     /// One decode round: each of `seqs` takes its token of `ids` in one batched pass; scores as if alone.
-    pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64) !void {
-        if (seqs.len == 0 or seqs.len != ids.len) return error.UnexpectedTensor;
-        var cap: usize = 0;
-        for (seqs) |q| {
-            if (q.fed + 1 > q.cap) return error.UnexpectedTensor;
-            cap = @max(cap, q.cap);
-        }
-        const rows = try e.gpa.alloc(batch.Lane, seqs.len);
-        defer e.gpa.free(rows);
-        const s = try e.reserve(seqs.len);
-        // each row's attention runs alone on the block scores
-        const scores = try e.reserveScores(cap, 1);
-        for (rows, seqs) |*l, q| l.* = .{ .seq = q.view(scores), .pos = q.fed };
-        // an untaught stream's row reads no pocket: a round of them alone leaves it out, a mixed one scales it by 0
-        const untaught = try e.gpa.alloc(bool, seqs.len);
-        defer e.gpa.free(untaught);
-        const scales = try e.gpa.alloc(f32, seqs.len);
-        defer e.gpa.free(scales);
-        for (untaught, seqs) |*u, q| u.* = q.untaught;
-        const reads = pocket.reads(untaught, scales);
-        defer e.taught_rows = 0;
-        if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
-        var p: batch.Pass(Tri) = .{
-            .gpa = e.gpa,
-            .io = e.io,
-            .stream = e.stream.*,
-            .tri = tri,
-            .k = &e.batch_k,
-            .s = s,
-            .m = if (reads == .none) e.shipped() else e.model(),
-            .seq = rows[0].seq,
-            .lanes = rows,
-            .hooks = .{ .logits = .all, .logits_out = out },
-        };
-        const has_media = for (seqs) |q| {
-            if (q.media != null) break true;
-        } else false;
-        if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
-            const key = try round_graph.Key.init(seqs, s.ids, scores, out);
-            e.collective.?.round_graph = &e.round_graph;
-            try e.round_graph.run(key, &p, ids);
-        } else try p.chunk(ids, 0, null);
-        try e.complete();
-        const d = e.stream.d;
-        for (seqs, 0..) |q, r| {
-            try cuda.memory.download(d, out + r * vocab * 2, std.mem.sliceAsBytes(q.logits)[0 .. vocab * 2]);
-            q.fed += 1;
-        }
-    }
+    const round_mod = @import("cuda_prompt_round.zig");
+    pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64, picks: ?[]u32, need: []const bool, pick: bool) !bool { return round_mod.round(e, Tri, tri, seqs, ids, out, picks, need, pick); }
+    pub fn picksOnly(e: *const Engine, picks: ?[]u32, need: []const bool) bool { return round_mod.picksOnly(e, picks, need); }
+    pub fn canVerifyPick(e: *const Engine) bool { return round_mod.canVerifyPick(e); }
+    pub fn canVerifyTopk(e: *const Engine) bool { return round_mod.canVerifyTopk(e); }
+    pub fn pickPairs(e: *Engine, n: usize) !u64 { return round_mod.pickPairs(e, n); }
+    pub fn topkBuf(e: *Engine, n: usize, k: usize) !u64 { return round_mod.topkBuf(e, n, k); }
+    pub fn gotTopk(e: *const Engine, n: usize, k: usize) []const u8 { return round_mod.gotTopk(e, n, k); }
 };
 
 /// One stream's caches. `fed` tokens have already gone through the model.
-pub const Seq = struct {
-    /// The owning compute stream; synthetic non-device fixtures may leave it absent.
-    stream: ?cuda.Stream = null,
-    media: ?@import("cuda_media.zig").State = null,
-    rank_id: u64 = 0,
-    gen: u64 = 0, // its graphs' keys (cuda_window_graph.nextGen): unique among the engine's sequences
-    /// The heads its DeltaNet states and KV caches hold (its engine's), which a snapshot's save and restore read.
-    heads: Heads = .full,
-    conv: []cuda.DeviceBuffer,
-    state: []cuda.DeviceBuffer,
-    kc: []cuda.DeviceBuffer,
-    vc: []cuda.DeviceBuffer,
-    ikc: []cuda.DeviceBuffer,
-    pooled: []cuda.DeviceBuffer,
-    /// kc, vc, ikc and pooled as borrowed views of page 0 of these pages (null: each its own contiguous buffer).
-    paged: ?pages.Paged = null,
-    tail: cuda.DeviceBuffer,
-    history: [2]i64,
-    fed: usize,
-    logits: []u8,
-    cap: usize,
-    /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
-    untaught: bool = false,
-
-    /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
-    pub fn view(s: *Seq, scores: u64) batch.SeqState {
-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
-    }
-
-    /// The attention kernels' page argument (zero: contiguous caches).
-    pub fn pg(s: *const Seq) @import("cuda_glue.zig").Pg {
-        return if (s.paged) |*p| p.pg() else .{};
-    }
-
-    pub fn deinit(s: *Seq, gpa: std.mem.Allocator) void {
-        if (s.stream) |stream| cuda.completion.drain(stream.d, stream, "Flash Next sequence work did not drain before release");
-        if (s.media) |*m| m.deinit();
-        freeBufs(s.conv);
-        freeBufs(s.state);
-        freeBufs(s.kc);
-        freeBufs(s.vc);
-        freeBufs(s.ikc);
-        freeBufs(s.pooled);
-        gpa.free(s.conv);
-        gpa.free(s.state);
-        gpa.free(s.kc);
-        gpa.free(s.vc);
-        gpa.free(s.ikc);
-        gpa.free(s.pooled);
-        if (s.paged) |*p| p.deinit(gpa);
-        if (s.tail.ptr != 0) s.tail.free();
-        gpa.free(s.logits);
-    }
-};
-
-fn freeBufs(bs: []cuda.DeviceBuffer) void {
-    for (bs) |*b| b.free();
-}
-
-test {
-    _ = @import("cuda_prompt_index_test.zig");
-}
-
-test "a failed fill frees the buffer it was filling and every one before it" {
-    const Fake = struct {
-        live: *usize,
-        pub fn free(b: *@This()) void {
-            b.live.* -= 1;
-        }
-    };
-    const Src = struct {
-        live: *usize,
-        fills: *usize,
-        fail_at: usize,
-        fn make(s: @This()) !Fake {
-            s.live.* += 1;
-            return .{ .live = s.live };
-        }
-        fn fill(s: @This(), _: *Fake) !void {
-            s.fills.* += 1;
-            if (s.fills.* == s.fail_at) return error.FillFailed;
-        }
-    };
-    for ([_]usize{ 1, 2, 4 }) |fail_at| {
-        var live: usize = 0;
-        var fills: usize = 0;
-        try std.testing.expectError(error.FillFailed, made(Fake, std.testing.allocator, 4, Src{ .live = &live, .fills = &fills, .fail_at = fail_at }));
-        try std.testing.expectEqual(@as(usize, 0), live);
-    }
-    var live: usize = 0;
-    var fills: usize = 0;
-    const all = try made(Fake, std.testing.allocator, 3, Src{ .live = &live, .fills = &fills, .fail_at = 0 });
-    defer std.testing.allocator.free(all);
-    try std.testing.expectEqual(@as(usize, 3), live);
-}
-
+pub const Seq = @import("cuda_prompt_seq.zig").Seq;
 pub const parseChunk = chunks.parseChunk;
 pub const chunkRows = chunks.chunkRows;
-
 test {
-    _ = @import("cuda_sequence_completion_test.zig");
-    _ = chunks;
-    _ = sizes;
+    _ = @import("cuda_prompt_index_test.zig");
+    _ = @import("cuda_prompt_seq.zig");
+    _ = @import("cuda_prompt_load.zig");
+    _ = @import("cuda_prompt_windows.zig");
+    _ = @import("cuda_prompt_share.zig");
+    _ = @import("cuda_prompt_wt.zig");
+    _ = @import("cuda_round_graph.zig");
 }

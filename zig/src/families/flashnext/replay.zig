@@ -18,6 +18,7 @@ pub const prompt_w = @import("prompt_w.zig");
 pub const engine_widths = @import("engine_widths.zig");
 pub const tfq3 = @import("tfq3.zig");
 pub const gdn_step = @import("gdn.zig");
+pub const attn2 = @import("attn2.zig");
 pub const Tp2 = tpm.Tp2;
 pub const frags = @import("../../core/frags.zig");
 pub const vis_prompt = @import("vis_prompt.zig");

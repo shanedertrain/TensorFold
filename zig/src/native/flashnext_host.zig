@@ -432,13 +432,14 @@ const rows_image: api.prompt_cache.rows.Image = disk.image(Host);
 
 /// Flash Next engine over `dump`'s kernels/packs. `cache_gib`: null = 70% of RAM, cap 16 GiB; `why`: over-cap reason.
 pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, dump: ?[]const u8, window: i64, speed_up: ?[]const u8, cache_gib: ?f64, over_cap: bool, learn: ?Learn, vision: ?api.VisionOpen, a: Allocator, why: *[]const u8) !*Host {
-    return openConfigured(gpa, io, dir, dump, window, speed_up, cache_gib, over_cap, learn, vision, a, why, try tf.flashnext_replay.window_config.request(window, tf.flashnext_replay.TRAINED, fx.MARGIN, speed_up != null or platform.c.getenv("TF_FLASHNEXT_TP") != null, why));
+    return openConfigured(gpa, io, dir, dump, window, speed_up, cache_gib, over_cap, learn, vision, null, a, why, try tf.flashnext_replay.window_config.request(window, tf.flashnext_replay.TRAINED, fx.MARGIN, speed_up != null or platform.c.getenv("TF_FLASHNEXT_TP") != null, why));
 }
 
-pub fn openConfigured(gpa: Allocator, io: std.Io, dir: []const u8, dump: ?[]const u8, window: i64, speed_up: ?[]const u8, cache_gib: ?f64, over_cap: bool, learn: ?Learn, vision: ?api.VisionOpen, a: Allocator, why: *[]const u8, settings: tf.flashnext_replay.WindowSettings) !*Host {
+pub fn openConfigured(gpa: Allocator, io: std.Io, dir: []const u8, dump: ?[]const u8, window: i64, speed_up: ?[]const u8, cache_gib: ?f64, over_cap: bool, learn: ?Learn, vision: ?api.VisionOpen, drafter: ?tf.flashnext_dflash2.Open, a: Allocator, why: *[]const u8, settings: tf.flashnext_replay.WindowSettings) !*Host {
     const budget_settings = try images.budgetSettings(io, dir, vision, speed_up != null or std.c.getenv("TF_FLASHNEXT_TP") != null, a, why, try @import("flashnext_memory").withCache(settings, cache_gib));
     const eng = try fx.Engine.loadConfigured(gpa, io, dir, dump, speed_up, budget_settings);
     errdefer eng.deinit();
+    if (drafter) |d| try tf.flashnext_dflash2.attach(gpa, io, eng, d, a, why); // before the warm-up: its reply drafts
     if (learn != null and eng.r.tp != null) {
         why.* = "--learn is not kept across a Flash Next pair yet: leave it out, or serve on one Mac";
         return error.LearnOnPair;
@@ -472,6 +473,7 @@ pub fn openWarmed(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine, 
     const context_limit: i64 = @as(i64, @intCast(eng.r.window.capacity)) - fx.MARGIN;
     h.* = .{ .gpa = gpa, .io = io, .eng = eng, .follower = follower, .load_limit = limit orelse 0, .vis = vis, .info_ = .{ .benchmark_ranks = if (eng.r.tp != null) 2 else 1, .benchmark_group = if (eng.r.tp) |t| t.benchmark_group else null, .name = "flashnext-zig", .draft_kv = .{ .bytes = eng.m.mtp.keys.b.length() + eng.m.mtp.vals.b.length(), .dtype = .bf16, .scope = .rank }, .draft_sources = draft_sources, .prompt_cache_plan = cache_plan, .lanes = 1, .greedy_only = eng.r.tp != null, .context_window = @intCast(if (window > 0) @min(window, context_limit) else context_limit) } };
     h.shared_gdn_pipe = eng.r.gdn_pipe;
+    if (eng.df != null) h.info_.draft_sources.drafter = .{ .kind = "DFlash2" }; // the MTP head stays loaded beside it
     h.fsr = eng.r.fsr;
     h.warm = .{ .queue = eng.r.queue };
     h.info_.structures = eng.r.tp == null;

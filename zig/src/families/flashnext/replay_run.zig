@@ -64,6 +64,9 @@ pub const Run = struct {
     draws: @import("sample.zig").Draws = undefined, // a sampled reply's draws, and a sampled stream's drafts over the head's ids
     take_pipe: mtl.Pipeline = undefined,
     gpu_round: bool = false,
+    /// a FITQ file's seams (fitq_seam.zig) and its routed calls' scratch; null for an MLX checkpoint
+    fitq: ?*@import("fitq_seam.zig").Seam = null,
+    fitq_work: ?*@import("../../core/fitq_experts_metal.zig").Work = null,
     ar: Buf = undefined,
     probe: ?Buf = null,
     lg_probe: ?Buf = null, // FZ_DBENCH: every layer's router logits, MAXR * 513 floats a layer

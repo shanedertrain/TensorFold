@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const core = @import("core");
 const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
+const Store = @import("cuda_store.zig").Store;
 
 const dims: usize = 2560;
 const streams: usize = 4;
@@ -42,23 +43,11 @@ fn readU16(raw: []const u8, i: usize) u16 {
     return std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
 }
 
-fn shardPath(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
-    defer gpa.free(text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
-    defer parsed.deinit();
-    const map = try core.safetensors.index.weightMap(parsed.value);
-    const file = map.get(prefix ++ "hc_norm.weight") orelse return error.MissingTensor;
-    return std.fs.path.join(gpa, &.{ dir, file.string });
-}
-
-fn triple(file: *const core.safetensors.File, name: []const u8, rows: usize, k8: usize) !Triple {
+fn triple(store: *Store, name: []const u8, rows: usize, k8: usize) !Triple {
     var buf: [180]u8 = undefined;
-    const w = file.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse return error.MissingTensor;
-    const s = file.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{name})) orelse return error.MissingTensor;
-    const b = file.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{name})) orelse return error.MissingTensor;
+    const w = try store.hold(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}));
+    const s = try store.hold(try std.fmt.bufPrint(&buf, "{s}.scales", .{name}));
+    const b = try store.hold(try std.fmt.bufPrint(&buf, "{s}.biases", .{name}));
     if (!w.is(.u32, &.{ rows, k8 }) or !s.is(.bf16, &.{ rows, k8 / 4 }) or !b.is(.bf16, &.{ rows, k8 / 4 })) return error.UnexpectedTensor;
     return .{ .w = w, .s = s, .b = b };
 }
@@ -108,11 +97,9 @@ test "a zero down sum without an inject gate is SiLU zero" {
 /// Mixer read-out of `hidden` (four stream copies) and the head's scores of that mixed row.
 pub fn scores(comptime Tri: type, gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *cuda.Driver, stream: *cuda.Stream, tri: Tri, hidden: []const u16) !u32 {
     if (hidden.len != wide) return error.UnexpectedTensor;
-    const path = try shardPath(gpa, io, model_dir);
-    defer gpa.free(path);
-    var file = try core.safetensors.File.open(gpa, io, path);
-    defer file.close(io);
-    const gamma = file.get(prefix ++ "hc_norm.weight") orelse return error.MissingTensor;
+    var file = try Store.open(gpa, io, model_dir);
+    defer file.deinit();
+    const gamma = try file.hold(prefix ++ "hc_norm.weight");
     if (!gamma.is(.bf16, &.{wide})) return error.UnexpectedTensor;
     const down = try triple(&file, prefix ++ "input_mix_weight_down", low, wide / 8);
     const up = try triple(&file, prefix ++ "input_mix_weight_up", wide, low / 8);

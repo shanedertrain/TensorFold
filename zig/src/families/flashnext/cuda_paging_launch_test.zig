@@ -38,7 +38,7 @@ test "paged launches: prep, pool, tiled QSA, ahead, one-buffer and fused select 
     g.f.prep_paged = fun(&d, 2);
     g.f.pool = fun(&d, 3);
     g.f.pool_paged = fun(&d, 4);
-    g.f.scores_tile = fun(&d, 5);
+    g.f.scores_tile = @splat(fun(&d, 5));
     g.f.scores_paged = fun(&d, 6);
     g.f.chunks_ahead = fun(&d, 7);
     g.f.chunks_ahead_paged = fun(&d, 8);

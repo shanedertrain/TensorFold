@@ -1,8 +1,10 @@
-//! The MLX 4-bit group-32 token table: host dequant matches glue._embed, and the same bytes go to the GPU.
+//! The token table: MLX 4-bit group-32 (host dequant matches glue._embed), dense BF16, or FITQ rows (int8row,
 
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
+const Store = @import("cuda_store.zig").Store;
+const fitq_rows = @import("cuda_fitq_rows.zig");
 
 const Tensor = core.safetensors.Tensor;
 
@@ -10,68 +12,68 @@ pub const weight_name = "language_model.model.embed_tokens.weight";
 pub const scales_name = "language_model.model.embed_tokens.scales";
 pub const biases_name = "language_model.model.embed_tokens.biases";
 
-const Triple = struct { weight: Tensor, scales: Tensor, biases: Tensor };
-
-/// core's index of a header over `data`; a tensor of a dtype or rank core does not name is left out, not refused.
-fn index(arena: std.mem.Allocator, header: []const u8, data: []const u8) !core.safetensors.Header {
-    return core.safetensors.parseHeaderOptions(arena, header, data.len, .{ .unsupported = .omit });
+/// A FITQ store's token table record [vocab, dims] (int8row, packedrow or exact BF16: rows the
+pub fn admitFitq(store: anytype, vocab: usize, dims: usize) !core.fitq.Record {
+    const r = try store.record(weight_name);
+    if (r.rank != 2 or r.shape[0] != vocab or r.shape[1] != dims)
+        return store.refuse(error.UnexpectedTensor, "{s}: shape {any}, expected {any}", .{ r.name, r.shape[0..r.rank], &[_]usize{ vocab, dims } });
+    rowsFit(&r) catch return store.refuse(error.WrongFitqKind, "{s}: a FITQ {t} record, expected int8row, packedrow or exact BF16 rows [{d}, {d}]", .{ r.name, r.kind, vocab, dims });
+    return r;
 }
 
-/// `name` from core's index: the dtype asked for, rank 1 to 4, bytes that core checked against the shape.
-fn tensorAt(names: core.safetensors.Header, data: []const u8, name: []const u8, dtype: core.safetensors.DType) !Tensor {
-    const e = names.get(name) orelse return error.MissingTensor;
-    if (e.dtype != dtype or e.rank == 0 or e.rank > 4) return error.UnexpectedTensor;
-    return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = data[e.begin..e.end] };
+/// A table record [rows, dims] the lookup widens: some rows, dims a multiple of 8 (32 for packedrow).
+fn rowsFit(r: *const core.fitq.Record) !void {
+    try fitq_rows.check(r);
+    if (r.shape[0] == 0 or r.shape[1] % 8 != 0) return error.UnexpectedTensor;
 }
 
-/// The three embedding tensors inside one safetensors header. Other tensors, including rank above 4, are ignored.
-pub fn readTriple(gpa: std.mem.Allocator, header: []const u8, data: []const u8) !Triple {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const names = try index(arena.allocator(), header, data);
-    return .{
-        .weight = try tensorAt(names, data, weight_name, .u32),
-        .scales = try tensorAt(names, data, scales_name, .bf16),
-        .biases = try tensorAt(names, data, biases_name, .bf16),
-    };
+/// A packedrow record's code type as the gather takes it.
+pub fn codedOf(r: *const core.fitq.Record) cuda.embed_rows.EmbedRows.Coded {
+    const c = r.code.?;
+    const s = c.spec();
+    return .{ .code = @intFromEnum(c), .V = s.V, .L = s.L, .kS = s.kS, .W = s.W, .centre = @floatCast(s.centre()), .unit = r.unit32() };
 }
 
-/// The shard that holds the embedding table, mapped until `close`.
+/// The checkpoint's MLX embedding table, and any other tensor by name, through the engine's Store until `close`.
 pub const Mapped = struct {
-    io: std.Io,
-    file: std.Io.File,
-    map: std.Io.File.MemoryMap,
+    gpa: std.mem.Allocator,
+    store: *Store,
     weight: Tensor,
     scales: Tensor,
     biases: Tensor,
 
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Mapped {
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        errdefer file.close(io);
-        const len: usize = @intCast(try file.length(io));
-        if (len < 8) return error.BadSafetensors;
-        var map = try std.Io.File.MemoryMap.create(io, file, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
-        errdefer map.destroy(io);
-        const header_len = try core.safetensors.headerSize(std.mem.readInt(u64, map.memory[0..8], .little), len);
-        const triple = try readTriple(gpa, map.memory[8..][0..header_len], map.memory[8 + header_len ..]);
-        return .{ .io = io, .file = file, .map = map, .weight = triple.weight, .scales = triple.scales, .biases = triple.biases };
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Mapped {
+        const store = try gpa.create(Store);
+        errdefer gpa.destroy(store);
+        store.* = try Store.open(gpa, io, dir);
+        var m: Mapped = .{ .gpa = gpa, .store = store, .weight = undefined, .scales = undefined, .biases = undefined };
+        errdefer store.deinit();
+        m.weight = try m.lookup(gpa, weight_name, .u32);
+        m.scales = try m.lookup(gpa, scales_name, .bf16);
+        m.biases = try m.lookup(gpa, biases_name, .bf16);
+        return m;
     }
 
-    /// One named tensor in this shard. Rank 1 to 4.
+    /// One named tensor of the dtype asked for, rank 1 to 4, held until `close`.
     pub fn lookup(self: *const Mapped, gpa: std.mem.Allocator, name: []const u8, dtype: core.safetensors.DType) !Tensor {
-        const header_len = try core.safetensors.headerSize(std.mem.readInt(u64, self.map.memory[0..8], .little), self.map.memory.len);
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const data = self.map.memory[8 + header_len ..];
-        return tensorAt(try index(arena.allocator(), self.map.memory[8..][0..header_len], data), data, name, dtype);
+        _ = gpa;
+        const t = try self.store.hold(name);
+        if (t.dtype != dtype or t.rank == 0 or t.rank > 4) return error.UnexpectedTensor;
+        return t;
     }
 
     pub fn close(self: *Mapped) void {
-        self.map.destroy(self.io);
-        self.file.close(self.io);
+        self.store.deinit();
+        self.gpa.destroy(self.store);
         self.* = undefined;
     }
 };
+
+/// How the card holds the token table: MLX 4-bit affine (w, s, b), bf16 rows (w), or FITQ rows as stored (w the
+pub const Kind = enum { affine4, bf16, int8row, coded };
+
+/// A resident table's device pointers and form, what a pass's lookup reads (cuda_launch.Tri.embedRows); `coded` the
+pub const Rows = struct { w: u64 = 0, s: u64 = 0, b: u64 = 0, kind: Kind = .affine4, coded: ?cuda.embed_rows.EmbedRows.Coded = null };
 
 pub const Table = struct {
     w: cuda.DeviceBuffer,
@@ -79,7 +81,34 @@ pub const Table = struct {
     b: cuda.DeviceBuffer,
     rows: usize,
     dims: usize,
-    dense: bool = false,
+    kind: Kind = .affine4,
+    coded: ?cuda.embed_rows.EmbedRows.Coded = null,
+
+    /// The pointers and form a lookup reads.
+    pub fn view(t: *const Table) Rows {
+        return .{ .w = t.w.ptr, .s = t.s.ptr, .b = t.b.ptr, .kind = t.kind, .coded = t.coded };
+    }
+
+    /// The store's token table [vocab, dims]: FITQ rows and fp16 scales or dense BF16 as stored, or MLX affine; the
+    pub fn load(d: *const cuda.Driver, store: *Store, vocab: usize, dims: usize) !Table {
+        var buf: [64]u8 = undefined;
+        var line: [200]u8 = undefined;
+        if (store.fitq()) {
+            const r = try admitFitq(store, vocab, dims);
+            const t = try uploadRows(d, &r);
+            std.log.info("{s}", .{fitq_rows.tokenTableLine(&line, fitq_rows.label(&r, &buf), t.rows, t.dims, @tagName(t.kind))});
+            return t;
+        }
+        const weight = try store.tensor(weight_name);
+        const t = if (weight.dtype == .bf16)
+            try uploadDense(d, weight)
+        else if (weight.dtype == .u32 and weight.rank == 2 and weight.dim(1) == dims / 4)
+            try @import("cuda_tfq3.zig").uploadEmbedMlx8(store.gpa, d, store)
+        else
+            try upload(d, weight, try store.tensor(scales_name), try store.tensor(biases_name));
+        std.log.info("{s}", .{fitq_rows.tokenTableLine(&line, if (t.kind == .bf16) "safetensors bf16" else "MLX affine 4-bit", t.rows, t.dims, @tagName(t.kind))});
+        return t;
+    }
 
     /// Copies the three tensors. `dims` is hidden size (eight values per stored word).
     pub fn upload(d: *const cuda.Driver, weight: Tensor, scales: Tensor, biases: Tensor) !Table {
@@ -105,7 +134,31 @@ pub const Table = struct {
         const count = try std.math.mul(usize, weight.dim(0), weight.dim(1));
         if (weight.bytes.len != try std.math.mul(usize, count, 2)) return error.UnexpectedTensor;
         const zero: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
-        return .{ .w = try cuda.DeviceBuffer.fromHost(d, weight.bytes), .s = zero, .b = zero, .rows = weight.dim(0), .dims = weight.dim(1), .dense = true };
+        return .{ .w = try cuda.DeviceBuffer.fromHost(d, weight.bytes), .s = zero, .b = zero, .rows = weight.dim(0), .dims = weight.dim(1), .kind = .bf16 };
+    }
+
+    /// A FITQ table as stored (int8row u8 or packedrow streams, with the fp16 row scales; an
+    pub fn uploadRows(d: *const cuda.Driver, r: *const core.fitq.Record) !Table {
+        try rowsFit(r);
+        if (r.kind == .exact) return uploadDense(d, r.tensor().?);
+        const rows = r.shape[0];
+        const dims = r.shape[1];
+        const kind: Kind = switch (r.kind) {
+            .int8row => .int8row,
+            .packedrow => .coded,
+            else => unreachable, // rowsFit
+        };
+        const data = switch (kind) {
+            .int8row => r.parts.u8,
+            else => r.parts.streams,
+        };
+        if (r.parts.scale.len != try std.math.mul(usize, rows, 2)) return error.UnexpectedTensor;
+        var w = try cuda.DeviceBuffer.fromHost(d, data);
+        errdefer w.free();
+        var s = try cuda.DeviceBuffer.fromHost(d, r.parts.scale);
+        errdefer s.free();
+        const zero: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        return .{ .w = w, .s = s, .b = zero, .rows = rows, .dims = dims, .kind = kind, .coded = if (kind == .coded) codedOf(r) else null };
     }
 
     pub fn deinit(self: *Table) void {
@@ -142,38 +195,6 @@ pub fn dequant(weight: []const u8, scales: []const u8, biases: []const u8, dims:
             }
         }
     }
-}
-
-test "embedding bytes are read when another tensor has rank above 4" {
-    const header =
-        \\{"high":{"dtype":"U8","shape":[1,1,1,1,1],"data_offsets":[0,1]},
-        \\ "language_model.model.embed_tokens.weight":{"dtype":"U32","shape":[1,4],"data_offsets":[1,17]},
-        \\ "language_model.model.embed_tokens.scales":{"dtype":"BF16","shape":[1,1],"data_offsets":[17,19]},
-        \\ "language_model.model.embed_tokens.biases":{"dtype":"BF16","shape":[1,1],"data_offsets":[19,21]}}
-    ;
-    var data: [21]u8 = @splat(0);
-    data[1] = 0x21;
-    std.mem.writeInt(u16, data[17..19], 0x3f80, .little);
-    const triple = try readTriple(std.testing.allocator, header, &data);
-    try std.testing.expectEqual(@as(usize, 4), triple.weight.dim(1));
-    var out: [32]u16 = undefined;
-    try dequant(triple.weight.bytes, triple.scales.bytes, triple.biases.bytes, 32, 0, &out);
-    try std.testing.expectEqual(@as(u16, 0x3f80), out[0]);
-}
-
-test "a malformed embedding entry is refused with an error, and its bytes must match its shape" {
-    const bad = [_][]const u8{
-        "[]",
-        "{\"language_model.model.embed_tokens.weight\":5}",
-        "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"U32\",\"shape\":[1,4],\"data_offsets\":[0]}}",
-        "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"U32\",\"shape\":[1,4],\"data_offsets\":[-1,16]}}",
-        "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"U32\",\"shape\":[1,4],\"data_offsets\":[0.0,16]}}",
-        "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"U32\",\"shape\":[1000000,4],\"data_offsets\":[0,16]}," ++
-            "\"language_model.model.embed_tokens.scales\":{\"dtype\":\"BF16\",\"shape\":[1,1],\"data_offsets\":[16,18]}," ++
-            "\"language_model.model.embed_tokens.biases\":{\"dtype\":\"BF16\",\"shape\":[1,1],\"data_offsets\":[18,20]}}",
-    };
-    const data: [20]u8 = @splat(0);
-    for (bad) |header| try std.testing.expectError(error.BadSafetensors, readTriple(std.testing.allocator, header, &data));
 }
 
 test "one embedding group dequants nibbles with scale and bias" {

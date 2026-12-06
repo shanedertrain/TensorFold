@@ -24,7 +24,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     const tri: flash.Tri = .{ .s = stream, .own = &glue };
     const identity = try ranks.identity(gpu.gpa, gpu.io, dir, context, chunk);
     const master = @import("sys").getenv("TF_FLASHNEXT_RANK_TEST_MASTER") orelse "127.0.0.1";
-    const session = try ranks.Session.init(gpu.gpa, gpu.io, master, port, rank, identity, ranks.linkWait());
+    const session = try ranks.Session.init(gpu.gpa, gpu.io, master, port, rank, identity, ranks.linkWait(), true);
     const engine = prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir, 2, rank) catch |err| {
         session.poison();
         session.deinit();
@@ -35,7 +35,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
         session.deinit();
         engine.deinit();
     }
-    engine.collective = &session.collective;
+    engine.collective = if (session.collective) |*c| c else null;
     if (engine.chunk != chunk) return error.RankIdentity;
     const room = try session.room((try gpu.ctx.memInfo()).free);
     try check.expect(room > prompt.seqBytes(context, engine.heads) * 3, "both ranks have room for experimental caches", .{});
@@ -48,7 +48,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     }
     var first = try session.create(context);
     defer session.drop(&first);
-    try session.forward(flash.Tri, tri, &first, ids.items, .{});
+    try session.forward(flash.Tri, tri, &first, ids.items, .{}, ids.items.len);
     check.pass("two-rank prompt completed ({d} tokens)", .{ids.items.len});
     std.debug.print("LOGITS {x:0>16}\n", .{std.hash.Wyhash.hash(0, first.logits)});
     for (0..prompt.vocabulary) |i| {
@@ -58,37 +58,36 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     const kept = try session.save(&first, null);
     defer session.dropSaved(kept);
     const token = prompt.argmax(first.logits);
-    try session.forward(flash.Tri, tri, &first, &.{token}, .{});
+    try session.forward(flash.Tri, tri, &first, &.{token}, .{}, 0);
     const expected = try gpu.gpa.dupe(u8, first.logits);
     defer gpu.gpa.free(expected);
     try session.restore(&first, null, kept);
-    try session.forward(flash.Tri, tri, &first, &.{token}, .{});
+    try session.forward(flash.Tri, tri, &first, &.{token}, .{}, 0);
     try check.sameBytes("two-rank snapshot restore and replay", first.logits, expected);
     try session.restore(&first, null, kept);
     var second = try session.create(context);
     defer session.drop(&second);
-    try session.forward(flash.Tri, tri, &second, ids.items, .{});
-    try session.round(flash.Tri, tri, &.{ &first, &second }, &.{ token, token }, logits.ptr);
+    try session.forward(flash.Tri, tri, &second, ids.items, .{}, ids.items.len);
+    _ = try session.round(flash.Tri, tri, &.{ &first, &second }, &.{ token, token }, logits.ptr, null, &.{ true, true }, .{});
     try check.sameBytes("two-rank concurrent first stream", first.logits, expected);
     try check.sameBytes("two-rank concurrent second stream", second.logits, expected);
     if (@import("sys").environment.read(bool, "TF_FLASHNEXT_DECODE_GRAPH", false) catch false) {
-        const next = prompt.argmax(first.logits);
-        try session.forward(flash.Tri, tri, &second, &.{next}, .{});
-        try session.round(flash.Tri, tri, &.{&first}, &.{next}, logits.ptr);
-        try check.expect(engine.round_graph.exec != null, "plain decode created an executable", .{});
-        try check.sameBytes("plain decode graph capture preserves eager logits", first.logits, second.logits);
-        const handle = engine.round_graph.exec.?.handle;
-        const later = prompt.argmax(first.logits);
-        try session.forward(flash.Tri, tri, &second, &.{later}, .{});
-        try session.round(flash.Tri, tri, &.{&first}, &.{later}, logits.ptr);
-        try check.expect(engine.round_graph.exec != null and engine.round_graph.exec.?.handle == handle, "same-key plain decode reuses its executable", .{});
-        try check.sameBytes("plain decode graph replay preserves eager logits", first.logits, second.logits);
+        for (0..3) |_| {
+            const next = prompt.argmax(first.logits);
+            try session.forward(flash.Tri, tri, &second, &.{next}, .{}, 0);
+            _ = try session.round(flash.Tri, tri, &.{&first}, &.{next}, logits.ptr, null, &.{true}, .{});
+            try check.sameBytes("plain decode graph step preserves eager logits", first.logits, second.logits);
+        }
+        if (engine.tp2 != null) {
+            try check.expect(engine.round_graph.captures > 0, "plain decode created a step graph", .{});
+            try check.expect(engine.round_graph.replays > 0, "same-key plain decode replayed its step graph", .{});
+        }
         check.pass("plain decode graph capture and replay preserve eager logits", .{});
     }
     for (0..32) |_| {
         const next = prompt.argmax(first.logits);
         std.debug.print("TOKEN {d}\n", .{next});
-        try session.round(flash.Tri, tri, &.{&first}, &.{next}, logits.ptr);
+        _ = try session.round(flash.Tri, tri, &.{&first}, &.{next}, logits.ptr, null, &.{true}, .{});
     }
     check.pass("two-rank full-model prompt, snapshot replay, concurrent byte equality and 32 decode rows", .{});
 }

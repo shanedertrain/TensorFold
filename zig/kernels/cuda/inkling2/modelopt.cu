@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "experts.cuh"
+#include "fitq_rot.cuh"
 
 namespace ink2o {
 
@@ -288,8 +289,12 @@ __device__ __forceinline__ void act(const __nv_bfloat16* __restrict__ gate, cons
   out[i] = __float2bfloat16_rn(a);
 }
 
+__device__ __forceinline__ float combineElem(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float combineElem(float v) { return v; }
+
+template <typename Elem>
 __device__ __forceinline__ void combine(const int32_t* __restrict__ pick, const float* __restrict__ wts,
-                                        const __nv_bfloat16* __restrict__ ey, __nv_bfloat16* __restrict__ out,
+                                        const Elem* __restrict__ ey, __nv_bfloat16* __restrict__ out,
                                         int rows, int hidden, int slots, int experts) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * hidden) return;
@@ -310,8 +315,8 @@ __device__ __forceinline__ void combine(const int32_t* __restrict__ pick, const 
     }
     if (best < 0) break;
     seen |= 1u << best;
-    const int pair = r * slots + best;
-    const float term = __fmul_rn(__ldg(wts + pair), __bfloat162float(ey[pair * hidden + h]));
+    const size_t pair = (size_t)r * slots + best;
+    const float term = __fmul_rn(__ldg(wts + pair), combineElem(ey[pair * hidden + h]));
     total = __fadd_rn(total, term);
   }
   out[i] = __float2bfloat16_rn(total);
@@ -358,7 +363,226 @@ TF_INK2_MOE(tf_ink2moe_prompt_up, 4, NTW)
 extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_act(const __nv_bfloat16* g, const __nv_bfloat16* u, __nv_bfloat16* o, int n, float gc, float uc) {
   ink2o::act(g, u, o, n, gc, uc);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_act_split(const __nv_bfloat16* gu, __nv_bfloat16* o, int rows, int width, float gc, float uc) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * width) return;
+  const int r = i / width, j = i - r * width;
+  const float raw = __bfloat162float(gu[(size_t)r * 2 * width + j]);
+  const float g = gc * tanhf(raw / gc);
+  const float u = uc * tanhf(__bfloat162float(gu[(size_t)r * 2 * width + width + j]) / uc);
+  o[i] = __float2bfloat16_rn(g * (1.f / (1.f + expf(-raw))) * u);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_pad_slots(const int32_t* pick, const float* wts,
+    int32_t* pick_out, float* wts_out, int rows, int topk, int sentinel) {
+  const int slots = topk + 1;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * slots) return;
+  const int r = i / slots, s = i - r * slots;
+  pick_out[i] = (s < topk) ? pick[r * topk + s] : sentinel;
+  wts_out[i] = (s < topk) ? wts[r * topk + s] : 0.f;
+}
 extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine(const int32_t* p, const float* w, const __nv_bfloat16* e,
     __nv_bfloat16* o, int rows, int hidden, int slots, int experts) {
-  ink2o::combine(p, w, e, o, rows, hidden, slots, experts);
+  ink2o::combine<__nv_bfloat16>(p, w, e, o, rows, hidden, slots, experts);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine_f32(const int32_t* p, const float* w, const float* e,
+    __nv_bfloat16* o, int rows, int hidden, int slots, int experts) {
+  ink2o::combine<float>(p, w, e, o, rows, hidden, slots, experts);
+}
+
+__device__ __forceinline__ __nv_bfloat16 actEval(__nv_bfloat16 gb, __nv_bfloat16 ub, float gc, float uc) {
+  const float raw = __bfloat162float(gb);
+  const float g = gc * tanhf(raw / gc);
+  const float u = uc * tanhf(__bfloat162float(ub) / uc);
+  return __float2bfloat16_rn(g * (1.f / (1.f + expf(-raw))) * u);
+}
+
+// Vectorized 4-wide uint2 softcapped SwiGLU for [rows][2*width] gate-then-up BF16 (bit-exact with act_split).
+extern "C" __global__ void __launch_bounds__(128) tf_ink2moe_act_split_fast(
+    const __nv_bfloat16* __restrict__ gu, __nv_bfloat16* __restrict__ o, int rows, int width, float gc, float uc) {
+  const int r = blockIdx.y, j0 = blockIdx.x * 512 + threadIdx.x * 4;
+  if (r >= rows || j0 >= width) return;
+  const __nv_bfloat16* gr = gu + (size_t)r * 2 * width + j0;
+  const __nv_bfloat16* ur = gr + width;
+  __nv_bfloat16* dst = o + (size_t)r * width + j0;
+  if (j0 + 3 < width && ((width & 3) == 0)) {
+    const uint2 g4 = __ldg(reinterpret_cast<const uint2*>(gr));
+    const uint2 u4 = __ldg(reinterpret_cast<const uint2*>(ur));
+    const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&g4);
+    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&u4);
+    __nv_bfloat16 out4[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) out4[k] = actEval(gp[k], up[k], gc, uc);
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(out4);
+  } else {
+    for (int k = 0; k < 4 && j0 + k < width; ++k) dst[k] = actEval(gr[k], ur[k], gc, uc);
+  }
+}
+
+// Fast warp-sorted float4 ascending-expert combine over FP32 [rows][slots][hidden] (64t, 9 CTAs/row, bit-exact).
+extern "C" __global__ void __launch_bounds__(64) tf_ink2moe_combine_f32_fast(
+    const int32_t* __restrict__ pick, const float* __restrict__ wts, const float* __restrict__ ey,
+    __nv_bfloat16* __restrict__ out, int rows, int hidden, int slots, int experts) {
+  __shared__ int ord_slot[32];
+  __shared__ float ord_wt[32];
+  __shared__ int ord_n;
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  if (threadIdx.x < 32) {
+    const int lane = threadIdx.x;
+    int ex = (lane < slots) ? pick[r * slots + lane] : 0x7fffffff;
+    if (ex < 0 || ex >= experts) ex = 0x7fffffff;
+    const float wv = (lane < slots && ex != 0x7fffffff) ? wts[r * slots + lane] : 0.f;
+    int cnt = 0;
+    for (int n = 0; n < slots; ++n) {
+      int mv = ex, ml = lane;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const int ov = __shfl_xor_sync(0xffffffffu, mv, o);
+        const int ol = __shfl_xor_sync(0xffffffffu, ml, o);
+        if (ov < mv || (ov == mv && ol < ml)) { mv = ov; ml = ol; }
+      }
+      const int best_ex = __shfl_sync(0xffffffffu, mv, 0);
+      if (best_ex == 0x7fffffff) break;
+      const int best_l = __shfl_sync(0xffffffffu, ml, 0);
+      const float best_w = __shfl_sync(0xffffffffu, wv, best_l);
+      if (lane == 0) { ord_slot[cnt] = best_l; ord_wt[cnt] = best_w; }
+      if (lane == best_l) ex = 0x7fffffff;
+      ++cnt;
+    }
+    if (lane == 0) ord_n = cnt;
+  }
+  __syncthreads();
+  const int h0 = blockIdx.y * 256 + threadIdx.x * 4;
+  if (h0 >= hidden) return;
+  const int cnt = ord_n;
+  if (h0 + 3 < hidden && ((hidden & 3) == 0)) {
+    float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
+    for (int k = 0; k < cnt; ++k) {
+      const float w = ord_wt[k];
+      const size_t pair = (size_t)r * slots + ord_slot[k];
+      const float4 v = __ldg(reinterpret_cast<const float4*>(ey + pair * hidden + h0));
+      t0 = __fadd_rn(t0, __fmul_rn(w, v.x));
+      t1 = __fadd_rn(t1, __fmul_rn(w, v.y));
+      t2 = __fadd_rn(t2, __fmul_rn(w, v.z));
+      t3 = __fadd_rn(t3, __fmul_rn(w, v.w));
+    }
+    __nv_bfloat16 o4[4] = {__float2bfloat16_rn(t0), __float2bfloat16_rn(t1), __float2bfloat16_rn(t2), __float2bfloat16_rn(t3)};
+    *reinterpret_cast<uint2*>(out + (size_t)r * hidden + h0) = *reinterpret_cast<const uint2*>(o4);
+  } else {
+    for (int j = 0; j < 4 && h0 + j < hidden; ++j) {
+      float t = 0.f;
+      for (int k = 0; k < cnt; ++k) {
+        const size_t pair = (size_t)r * slots + ord_slot[k];
+        t = __fadd_rn(t, __fmul_rn(ord_wt[k], ey[pair * hidden + h0 + j]));
+      }
+      out[(size_t)r * hidden + h0 + j] = __float2bfloat16_rn(t);
+    }
+  }
+}
+
+namespace ink2fq {
+constexpr int kMaxBlocks = 8, kMaxQueries = 3;
+__device__ __forceinline__ float bf16(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
+__device__ __forceinline__ uint16_t tobf16(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ float wsum(float v) { for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o)); return v; }
+template <int N> __device__ __forceinline__ void bsum(float (&v)[N], float* sh) {
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  for (int i = 0; i < N; ++i) v[i] = wsum(v[i]);
+  __syncthreads();
+  if (lane == 0) for (int i = 0; i < N; ++i) sh[i * 32 + w] = v[i];
+  __syncthreads();
+  for (int i = 0; i < N; ++i) v[i] = __shfl_sync(0xffffffffu, wsum(lane < nw ? sh[i * 32 + lane] : 0.f), 0);
+}
+struct MixArgs { const uint16_t* blocks[kMaxBlocks]; const void* partial; const float* query; const uint16_t* norm[kMaxQueries]; uint16_t* out; int n_blocks, partial_bf16, nq, rows, C; float eps; };
+template <int MN> __device__ __forceinline__ void mix1(const MixArgs& a, size_t row, int n, float* sh, float* wts, float* rr) {
+  const int C = a.C; float vals[MN][5], ss[MN] = {};
+#pragma unroll
+  for (int k = 0; k < 5; ++k) {
+    const int c = static_cast<int>(threadIdx.x) + k * 512;
+    if (c < C) {
+#pragma unroll
+      for (int j = 0; j < MN; ++j) if (j < n) {
+        const float x = j < a.n_blocks ? bf16(a.blocks[j][row * C + c]) : (a.partial_bf16 ? bf16(static_cast<const uint16_t*>(a.partial)[row * C + c]) : static_cast<const float*>(a.partial)[row * C + c]);
+        vals[j][k] = x; ss[j] = __fadd_rn(ss[j], __fmul_rn(x, x));
+      }
+    }
+  }
+  bsum<MN>(ss, sh);
+  if (threadIdx.x < n) rr[threadIdx.x] = rsqrtf(__fadd_rn(__fdiv_rn(ss[threadIdx.x], static_cast<float>(C)), 1e-6f));
+  __syncthreads();
+  float dots[MN] = {};
+#pragma unroll
+  for (int k = 0; k < 5; ++k) {
+    const int c = static_cast<int>(threadIdx.x) + k * 512;
+    if (c < C) {
+      const float qv = a.query[c];
+#pragma unroll
+      for (int j = 0; j < MN; ++j) if (j < n) { const float nv = __fmul_rn(vals[j][k], rr[j]); vals[j][k] = nv; dots[j] = __fadd_rn(dots[j], __fmul_rn(qv, nv)); }
+    }
+  }
+  bsum<MN>(dots, sh);
+  if (threadIdx.x == 0) {
+    const float sc = rsqrtf(static_cast<float>(C)); float m = -INFINITY, t = 0.f;
+    for (int j = 0; j < n; ++j) { wts[j] = __fmul_rn(dots[j], sc); m = fmaxf(m, wts[j]); }
+    for (int j = 0; j < n; ++j) t = __fadd_rn(t, expf(__fsub_rn(wts[j], m)));
+    for (int j = 0; j < n; ++j) wts[j] = __fdiv_rn(expf(__fsub_rn(wts[j], m)), t);
+  }
+  __syncthreads();
+  float s[1] = {0.f}, hc[5];
+#pragma unroll
+  for (int k = 0; k < 5; ++k) {
+    const int c = static_cast<int>(threadIdx.x) + k * 512; float h = 0.f;
+    if (c < C) {
+#pragma unroll
+      for (int j = 0; j < MN; ++j) if (j < n) h = __fadd_rn(h, __fmul_rn(wts[j], vals[j][k]));
+    }
+    s[0] = __fadd_rn(s[0], __fmul_rn(h, h)); hc[k] = h;
+  }
+  bsum<1>(s, sh);
+  const float r = rsqrtf(__fadd_rn(__fdiv_rn(s[0], static_cast<float>(C)), a.eps));
+  uint16_t* o = a.out + row * C;
+#pragma unroll
+  for (int k = 0; k < 5; ++k) { const int c = static_cast<int>(threadIdx.x) + k * 512; if (c < C) o[c] = tobf16(__fmul_rn(bf16(a.norm[0][c]), __fmul_rn(hc[k], r))); }
+}
+} // namespace ink2fq
+
+// Fused MLP FP32->BF16 RMSNorm + FITQ rot_256_8 producer (writes normalized BF16 + INT8 xin in 1 launch, bit-exact).
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_fitq_rms_rot256(
+    const float* __restrict__ in, const uint16_t* __restrict__ w, uint16_t* out, int C, float eps,
+    const uint32_t* __restrict__ isign, int8_t* __restrict__ xq, int ldq, float* __restrict__ xamax, int* __restrict__ xsum) {
+  __shared__ float sh[32]; const size_t row = blockIdx.x;
+  const float* x = in + row * C; uint16_t* o = out + row * C;
+  float v[5], s[1] = {0.f};
+#pragma unroll
+  for (int k = 0; k < 5; ++k) { const int c = static_cast<int>(threadIdx.x) + k * 512; const float val = c < C ? x[c] : 0.f; v[k] = val; s[0] = __fadd_rn(s[0], __fmul_rn(val, val)); }
+  ink2fq::bsum<1>(s, sh);
+  const float r = rsqrtf(__fadd_rn(__fdiv_rn(s[0], static_cast<float>(C)), eps));
+#pragma unroll
+  for (int k = 0; k < 5; ++k) { const int c = static_cast<int>(threadIdx.x) + k * 512; if (c < C) o[c] = ink2fq::tobf16(__fmul_rn(ink2fq::bf16(w[c]), __fmul_rn(v[k], r))); }
+  __syncthreads();
+  const int nt = tf_fitq::rot_threads(C, 8);
+  if ((int)threadIdx.x >= nt) return;
+  tf_fitq::rot_row<8, 256>(row, threadIdx.x, nt, out, C, C, isign, nullptr, 0, xq, ldq, xamax, xsum);
+}
+
+// Fused MLP residual mix (nq=1, n<=5) + FITQ rot_256_8 producer (BF16 + INT8 xin in 1 launch, bit-exact).
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_fitq_mix_rot256(
+    const ink2fq::MixArgs a, const uint32_t* __restrict__ isign, int8_t* __restrict__ xq, int ldq,
+    float* __restrict__ xamax, int* __restrict__ xsum) {
+  __shared__ float sh[32 * 5], wts[ink2fq::kMaxBlocks + 1], rr[ink2fq::kMaxBlocks + 1];
+  const size_t row = blockIdx.x; const int C = a.C, n = a.n_blocks + 1;
+  if (n == 1) ink2fq::mix1<1>(a, row, n, sh, wts, rr);
+  else if (n == 2) ink2fq::mix1<2>(a, row, n, sh, wts, rr);
+  else if (n <= 4) ink2fq::mix1<4>(a, row, n, sh, wts, rr);
+  else ink2fq::mix1<5>(a, row, n, sh, wts, rr);
+  __syncthreads();
+  const int nt = tf_fitq::rot_threads(C, 8);
+  if ((int)threadIdx.x >= nt) return;
+  tf_fitq::rot_row<8, 256>(row, threadIdx.x, nt, a.out, C, C, isign, nullptr, 0, xq, ldq, xamax, xsum);
+}
+
+#include "modelopt_fitq.cuh"
+#include "modelopt_fitq_p5.cuh"
+#include "pre8_u8_p5.cuh"
+#include "moe_gather_w3.cuh"

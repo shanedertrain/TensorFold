@@ -531,12 +531,12 @@ test "the child's flags carry the cache format the benchmark asked for" {
     const a = arena.allocator();
     var p = plan;
     p.backend = server.buildBackend();
-    for ([_][]const u8{ "bf16", "fp8" }) |format| {
+    for ([_][]const u8{ "bf16", "fp8", "int8" }) |format| {
         p.kv_cache = format;
         const args = try server.argv(a, p);
         var u: cli.Usage = .{};
         const parsed = try cli.parse(a, args[2..], &u);
-        try std.testing.expectEqualStrings(format, parsed.kv_cache);
+        try std.testing.expectEqualStrings(format, parsed.kv_cache.?);
         var n: usize = 0;
         for (args) |x| n += @intFromBool(std.mem.eql(u8, x, "--kv-cache"));
         try std.testing.expectEqual(@as(usize, 1), n);

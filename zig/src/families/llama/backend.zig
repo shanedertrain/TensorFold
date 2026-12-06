@@ -29,6 +29,12 @@ pub const Slots = struct {
     growth: *const fn (ctx: *anyopaque, stream: *lanes.Stream, capacity: usize) u64,
     prepare: *const fn (ctx: *anyopaque, stream: *lanes.Stream, capacity: usize) anyerror!void,
     shed: *const fn (ctx: *anyopaque, bytes: u64) void,
+    /// Optional DFlash2 target-tap hooks (null for autoregressive Llama drafters).
+    tap_prepare: ?*const fn (ctx: *anyopaque, m: *Metal) anyerror!?fwd.Tap = null,
+    on_prefill_taps: ?*const fn (ctx: *anyopaque, m: *Metal, stream: *lanes.Stream, buf: mtl.Buffer, start: usize, rows: usize) anyerror!void = null,
+    on_verify_taps: ?*const fn (ctx: *anyopaque, m: *Metal, stream: *lanes.Stream, buf: mtl.Buffer, row0: usize, start: usize, rows: usize) void = null,
+    on_keep: ?*const fn (ctx: *anyopaque, m: *Metal, stream: *lanes.Stream, kept: usize) anyerror!void = null,
+    on_release: ?*const fn (ctx: *anyopaque, stream: *lanes.Stream) void = null,
 };
 
 pub const Metal = struct {
@@ -47,6 +53,9 @@ pub const Metal = struct {
     landed: u64 = 0, // slots below it are written
     flights: std.ArrayList(Flight) = .empty,
     values: []f32, // a logits row as f32, for the host twin of the GPU draw
+    tap_prompt: ?mtl.Buffer = null, // DFlash2 prompt-chunk taps [prompt_rows, ntaps, hidden] bf16
+    tap_step: ?mtl.Buffer = null, // DFlash2 verify-batch taps [batch_rows, ntaps, hidden] bf16
+    tap_count: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
         const out = try gpa.create(Metal);
@@ -63,6 +72,8 @@ pub const Metal = struct {
 
     pub fn deinit(self: *Metal) void {
         self.drain() catch {};
+        if (self.tap_prompt) |b| b.deinit();
+        if (self.tap_step) |b| b.deinit();
         self.flights.deinit(self.gpa);
         self.tokens.deinit();
         self.gpa.free(self.values);
@@ -172,10 +183,33 @@ pub const Metal = struct {
         while (self.flights.items.len > 0) try self.land();
     }
 
+    fn tapFor(self: *Metal, prompt_pass: bool) !?fwd.Tap {
+        const sl = self.slots orelse return null;
+        const prep = sl.tap_prepare orelse return null;
+        var tp = (try prep(sl.ctx, self)) orelse return null;
+        if (self.tap_count != tp.layers.len) {
+            if (self.tap_prompt) |b| b.deinit();
+            if (self.tap_step) |b| b.deinit();
+            self.tap_prompt = null;
+            self.tap_step = null;
+            self.tap_count = tp.layers.len;
+        }
+        const rb = tp.layers.len * self.model.config.hidden * 2;
+        if (prompt_pass) {
+            if (self.tap_prompt == null) self.tap_prompt = try self.model.device.buffer(st.prompt_rows * rb, mtl.ResourceOptions.private);
+            tp.buf = self.tap_prompt.?;
+        } else {
+            if (self.tap_step == null) self.tap_step = try self.model.device.buffer(st.batch_rows * rb, mtl.ResourceOptions.private);
+            tp.buf = self.tap_step.?;
+        }
+        return tp;
+    }
+
     /// Run `ids` at the cache's end in prompt chunks; a stream's pass stops at its chunk starts and reuse marks.
     fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
         const base = cache.len;
         var at: usize = 0;
+        const tap = if (stream != null) try self.tapFor(true) else null;
         while (at < ids.len) {
             var end = @min(ids.len, at + st.prompt_rows);
             if (stream) |sm| {
@@ -188,7 +222,10 @@ pub const Metal = struct {
                 };
             }
             const s = if (end - at > st.batch_rows) &self.prompt else &self.scratch;
-            try fwd.run(self.model, s, cache, ids[at..end], .{});
+            const pos0 = cache.len;
+            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = tap });
+            if (stream) |sm| if (tap) |tp| if (self.slots) |sl| if (sl.on_prefill_taps) |cb|
+                try cb(sl.ctx, self, sm, tp.buf, pos0, end - at);
             cache.len += end - at;
             if (stream) |sm| lanes.prefill_widths.completed(self.gpa, sm, end - at);
             at = end;
@@ -350,11 +387,15 @@ pub const Metal = struct {
             @memcpy(ids[total + 1 ..][0..w.tokens.len], w.tokens);
             total += rows;
         }
-        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true });
+        const tap = try self.tapFor(false);
+        try fwd.runShared(self.model, &self.scratch, segments[0..windows.len], ids[0..total], .{ .all = true, .taps = tap });
         const all = self.scratch.logits_all.slice(u16, total * vocab);
         var base: usize = 0;
         for (windows, out, segments[0..windows.len]) |w, o, seg| {
             const rows = seg.rows;
+            const start = seg.cache.len;
+            if (tap) |tp| if (self.slots) |sl| if (sl.on_verify_taps) |cb|
+                cb(sl.ctx, self, w.stream, tp.buf, base, start, rows);
             seg.cache.len += rows;
             @memcpy(o.drafts, w.tokens);
             for (0..rows) |r| {
@@ -377,6 +418,7 @@ pub const Metal = struct {
             for (path, 0..) |r, i| if (r != i) return error.UnsupportedLlamaTree;
             if (path.len == 0 or path.len > w.rows() or w.rows() > cache.len) return error.UnsupportedLlamaWindow;
             cache.len = cache.len - w.rows() + path.len;
+            if (self.slots) |sl| if (sl.on_keep) |cb| try cb(sl.ctx, self, w.stream, path.len);
         }
     }
 
@@ -393,6 +435,7 @@ pub const Metal = struct {
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
         self.drain() catch |err| std.log.err("llama: a step in flight failed at release: {s}", .{@errorName(err)});
+        if (self.slots) |sl| if (sl.on_release) |cb| cb(sl.ctx, stream);
         if (self.caches.fetchRemove(stream)) |entry| {
             self.ledger.give(st.cacheBytes(&self.model.config, entry.value.capacity));
             entry.value.deinit();

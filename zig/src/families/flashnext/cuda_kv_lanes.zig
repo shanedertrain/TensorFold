@@ -29,6 +29,12 @@ pub fn pagedOnly() bool {
     return std.mem.eql(u8, v, "1");
 }
 
+/// --kv-cache unasked: 8-bit caches where they run (one rank, whole windows, own glue, no --slide or paging), else bf16
+pub fn kv8Unasked(tp: usize, slide: bool, captured: bool) bool {
+    const paged = (paging() catch 1) > 0 or (pages.pageTest() catch 1) > 0;
+    return tp == 1 and !slide and !captured and !paged;
+}
+
 /// Pages a stream maps at most: a full window and one more drafted window.
 fn mostPages(capacity: usize, tokens: usize) usize {
     return (capacity + windowRows() + tokens - 1) / tokens;
@@ -242,7 +248,7 @@ pub const Pool = struct {
         x.run = run;
         try p.mapStates(&x.seq);
         try p.e.clearSeq(&x.seq, cap);
-        // a new generation each open: every lane's caches share the arena's address, so the graph keys need it
+        // a new generation each open: graph keys take it only under TF_FLASHNEXT_GRAPH_REUSE=0; by default they hold
         x.seq.gen = @import("cuda_window_graph.zig").nextGen();
         x.used = true;
         return x.seq;
@@ -428,6 +434,14 @@ test "TF_FLASHNEXT_KV_PAGES: the layout asks for no snapshot slots, so a named p
         try std.testing.expectEqual(@as(usize, 0), p.snaps);
         try std.testing.expectEqual(cache, p.copied + p.kept); // what native/cuda_kv_pool.zig's kept() gives the store
     }
+}
+
+test "--kv-cache unasked: bf16 wherever 8-bit caches are refused (two ranks, --slide, a captured set)" {
+    try std.testing.expect(!kv8Unasked(2, false, false));
+    try std.testing.expect(!kv8Unasked(1, true, false));
+    try std.testing.expect(!kv8Unasked(1, false, true));
+    const paged = (paging() catch 1) > 0 or (pages.pageTest() catch 1) > 0;
+    try std.testing.expectEqual(!paged, kv8Unasked(1, false, false));
 }
 
 test {

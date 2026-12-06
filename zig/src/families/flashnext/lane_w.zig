@@ -20,6 +20,7 @@ pub const Lane = struct {
     six: ?Six = null,
     w: ?*const Wide = null,
     rows: ?*const rows_w.Dense = null, // the same projection in MLX layout on the row kernels (rows_load.zig)
+    fitq: ?*const @import("fitq_seam.zig").Lane = null, // a FITQ file's members on the 8-bit route (fitq_seam.zig)
 
     pub const Six = struct { wq: Buf, sbt: Buf };
 

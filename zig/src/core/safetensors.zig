@@ -262,16 +262,21 @@ pub const File = struct {
 
     /// `release`, with `keep`'s bytes (parts of this mapping read later) left in the pages they live in.
     pub fn releaseExcept(self: *const File, keep: []const []const u8, scratch: std.mem.Allocator) void {
+        self.releaseExceptCache(keep, scratch, true);
+    }
+
+    /// `releaseExcept`; with `cache` false only this mapping's pages leave and the page cache keeps the file.
+    pub fn releaseExceptCache(self: *const File, keep: []const []const u8, scratch: std.mem.Allocator, cache: bool) void {
         if (@import("builtin").os.tag != .linux) return;
         // a map that fell back to a heap copy (no mmap) holds the only bytes: DONTNEED would zero them
         const mem = self.map.memory;
         // page-cache advice goes through checkpoint_drop, which holds it until every TP rank has loaded
         if (self.map.section == null or keep.len == 0) {
             if (self.map.section != null) _ = std.os.linux.madvise(mem.ptr, mem.len, std.os.linux.MADV.DONTNEED);
-            @import("checkpoint_drop.zig").drop(self.file);
+            if (cache) @import("checkpoint_drop.zig").drop(self.file);
             return;
         }
-        dropExcept(mem.ptr, mem.len, self.file, keep, scratch);
+        dropExcept(mem.ptr, mem.len, self.file, keep, scratch, cache);
     }
 
     /// `bytes` (part of this file's mapping) marked read in no order, e.g. a table's rows; Linux only.
@@ -291,13 +296,14 @@ pub const File = struct {
     }
 };
 
-/// A mapped file's pages out of memory and its page cache, except the pages holding `keep`'s bytes.
+/// A mapped file's pages out of memory and (`cache`) its page cache, except the pages holding `keep`'s bytes.
 fn dropExcept(
     map: [*]u8,
     map_len: usize,
     file: std.Io.File,
     keep: []const []const u8,
     scratch: std.mem.Allocator,
+    cache: bool,
 ) void {
     const linux = std.os.linux;
     const base = @intFromPtr(map);
@@ -305,7 +311,7 @@ fn dropExcept(
     var spans: [8][2]usize = undefined;
     const kept = if (keep.len <= spans.len) spans[0..keep.len] else scratch.alloc([2]usize, keep.len) catch {
         _ = linux.madvise(map, map_len, linux.MADV.DONTNEED);
-        @import("checkpoint_drop.zig").drop(file);
+        if (cache) @import("checkpoint_drop.zig").drop(file);
         return;
     };
     defer if (kept.len > spans.len) scratch.free(kept);
@@ -327,16 +333,16 @@ fn dropExcept(
     }.less);
     var at: usize = 0;
     for (kept[0..n]) |sp| {
-        if (sp[0] > at) gap(map, file, at, sp[0] - at);
+        if (sp[0] > at) gap(map, file, at, sp[0] - at, cache);
         at = @max(at, sp[1]);
     }
-    if (at < map_len) gap(map, file, at, map_len - at);
+    if (at < map_len) gap(map, file, at, map_len - at, cache);
 }
 
-/// One run of a mapped shard's bytes out of memory and the page cache: a later read faults them back in.
-fn gap(map: [*]u8, file: std.Io.File, at: usize, len: usize) void {
+/// One run of a mapped shard's bytes out of memory and (`cache`) the page cache: a later read faults them back in.
+fn gap(map: [*]u8, file: std.Io.File, at: usize, len: usize, cache: bool) void {
     _ = std.os.linux.madvise(map + at, len, std.os.linux.MADV.DONTNEED);
-    @import("checkpoint_drop.zig").range(file, at, len);
+    if (cache) @import("checkpoint_drop.zig").range(file, at, len);
 }
 
 test "header entries" {

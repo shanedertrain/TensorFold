@@ -1,0 +1,577 @@
+//! DFlash2 drafts for Flash Next (--drafter): incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0, read unmodified), after
+const std = @import("std");
+const cuda = @import("cuda");
+const wt = @import("cuda_prompt_wt.zig");
+const mm = @import("dflash_mm.zig");
+const fm = @import("cuda_fitq_matrix.zig");
+const fp = @import("cuda_fitq_proj.zig");
+const taps_mod = @import("dflash_taps.zig");
+const select = @import("dflash_select.zig");
+const block = @import("dflash_block.zig");
+const ranks = @import("dflash_ranks.zig");
+const frame = @import("dflash_frame.zig");
+const graph = @import("dflash_graph.zig");
+pub const BLOCK: usize = 8;
+pub const MASK: u32 = 248077;
+pub const WIN: i64 = 2048; // the context window (and a ring's slots)
+pub const LAYERS: usize = 5;
+pub const D: usize = wt.dims;
+pub const QH: usize = 32;
+pub const HD: usize = 128;
+pub const QW: usize = QH * HD; // the queries' width, 4096
+pub const KVW: usize = 8 * HD;
+pub const QKV: usize = QW + 2 * KVW;
+pub const FF: usize = 7680;
+pub const PROJ: usize = 4 * D / 16; // a conv's dynamic taps: 2 convs' 2 taps a 16-channel group
+pub const RANK: usize = 256;
+pub const TOPK: usize = 16;
+pub const THETA: f32 = 10000;
+pub const EPS: f32 = 1e-6;
+pub const SCALE: f32 = 0.08838834764831845; // 128^-0.5
+pub const VOCAB: usize = wt.vocab;
+pub const CH: usize = 16; // key chunks of the chunked attention (df_attn_part)
+pub const CW: usize = 2 * TOPK; // a row's candidates: 16 ids, then 16 values' bits
+pub const MAX_S: usize = 16; // streams one block pass drafts for
+pub const MAX_M: usize = MAX_S * BLOCK; // block rows at most
+pub const MAX_CTX: usize = 2048; // context rows one ingest takes
+pub const STEP_ROWS: usize = 32 * 32; // a round's verify rows at most (its streams' windows)
+pub const TAP_ROW: usize = taps_mod.row_bytes;
+/// Device bytes a stream's context ring takes (K and V of every layer).
+pub const ring_bytes: u64 = LAYERS * 2 * @as(u64, @intCast(WIN)) * KVW * 2;
+/// flashnext_dflash's functions (glm_dflash.cu at Flash Next's width).
+pub const Kernels = struct {
+    tap: cuda.Function,
+    block_qkv: cuda.Function,
+    ctx_kv: cuda.Function,
+    conv: cuda.Function,
+    swiglu: cuda.Function,
+    attn_fused: cuda.Function,
+    attn_part: cuda.Function, // 8 keys ahead, then attn_merge: past ~500 keys at 3+ streams
+    attn_mma: cuda.Function, // tensor cores (other bits), then attn_merge
+    attn_merge: cuda.Function,
+    top16_part: cuda.Function,
+    top16_merge: cuda.Function,
+    rmsnorm: cuda.Function,
+    rmsnorm_pred: cuda.Function,
+    rmsnorm_pred_k: cuda.Function,
+    stream0: cuda.Function,
+    pub fn load(m: cuda.Module) !Kernels {
+        var k: Kernels = undefined;
+        inline for (@typeInfo(Kernels).@"struct".field_names) |n| @field(k, n) = try m.function("df_" ++ n);
+        return k;
+    }
+};
+/// A FITQ linear (a model.fitq drafter): its stacked members, each its own matrix reading the same input, and each
+pub const FitqLin = struct {
+    ms: [fp.most]fm.Fq = undefined,
+    col: [fp.most]u32 = undefined,
+    count: u8 = 0,
+    n: usize = 0,
+    k: usize = 0,
+    /// `m` [r][k] stacked after the members so far.
+    pub fn push(f: *FitqLin, m: fm.Fq) !void {
+        if (f.count == fp.most or m.m.k != f.k) return error.DrafterLayout;
+        f.ms[f.count] = m;
+        f.col[f.count] = @intCast(f.n);
+        f.count += 1;
+        f.n += m.m.n;
+    }
+    /// The members from `first` on, stacked from column 0 (k | v of q | k | v: the same matrices, uploaded once).
+    pub fn from(f: FitqLin, first: usize) !FitqLin {
+        var o: FitqLin = .{ .k = f.k };
+        for (f.ms[first..f.count]) |m| try o.push(m);
+        return o;
+    }
+    /// The kit's call writing each member's columns of `out` (bf16 rows, pitch n); the kit finds it by (ms[0], out).
+    pub fn call(f: FitqLin, out: u64) fp.Call {
+        var c: fp.Call = .{};
+        for (f.ms[0..f.count], f.col[0..f.count], 0..) |m, col, i| {
+            c.ms[i] = m;
+            c.outs[i] = out + @as(u64, col) * 2;
+            c.ldo[i] = @intCast(f.n);
+        }
+        c.n = f.count;
+        return c;
+    }
+};
+/// A drafter linear: bf16 tiles (model.safetensors) or FITQ members on the drafter's kit (model.fitq).
+pub const Lin = union(enum) { bf16: mm.Tiled, fitq: FitqLin };
+pub const LayerW = struct { in_norm: u64, post_norm: u64, qn: u64, kn: u64, a_base: u64, m_base: u64, qkv: Lin, kv: Lin, o: Lin, gu: Lin, down: Lin, a_proj: Lin, m_proj: Lin };
+/// A stream's drafter state: its ring, where its context starts, and its last verify's tap rows.
+pub const Slot = struct {
+    ring: cuda.DeviceBuffer,
+    from: i64 = 0, // the first position the ring holds for this sequence
+    v_step: u64 = 0, // the round whose verify wrote its rows (Drafter.rounds then)
+    v_row0: usize = 0,
+    v_rows: usize = 0,
+    v_pos0: i64 = 0,
+    pub fn init(d: *const cuda.Driver) !Slot {
+        return .{ .ring = try cuda.DeviceBuffer.alloc(d, ring_bytes) };
+    }
+    pub fn initIn(ring: cuda.DeviceBuffer) Slot {
+        std.debug.assert(ring.len >= ring_bytes);
+        return .{ .ring = ring };
+    }
+    pub fn takeRing(s: *Slot) cuda.DeviceBuffer {
+        const b = s.ring;
+        s.ring.ptr = 0;
+        s.ring.len = 0;
+        return b;
+    }
+    pub fn deinit(s: *Slot) void {
+        s.ring.free();
+    }
+};
+/// One stream's request: `n` rows of its last verify into its context first (0: none), its anchor at `pos`, its drafts.
+pub const Req = struct { slot: *Slot, pos: i64, n: usize, anchor: u32, propose: bool = true, depth: u8 = BLOCK - 1, out: *[BLOCK - 1]u32, probs: *[BLOCK - 1]f64 };
+/// A round's requests sorted: their kept rows as context runs, and those that propose, in order.
+pub const Sorted = struct { runs: []const Run, active: []const Req };
+/// Each request's kept rows still in taps_step (written in round `rounds`) as a run, else its context restarts at its
+pub fn sort(rounds: u64, taps_step: u64, reqs: []const Req, runs: *[MAX_S]Run, active: *[MAX_S]Req, lost: *u64) Sorted {
+    var nr: usize = 0;
+    var na: usize = 0;
+    for (reqs) |q| {
+        if (q.propose) {
+            active[na] = q;
+            na += 1;
+        }
+        const s = q.slot;
+        if (q.n == 0) continue;
+        if (s.v_step != rounds or q.n > s.v_rows or s.v_pos0 + @as(i64, @intCast(q.n)) != q.pos) {
+            s.from = q.pos; // its verify rows were overwritten (or never written): its context restarts here
+            lost.* += 1;
+            continue;
+        }
+        runs[nr] = .{ .ring = s.ring.ptr, .taps = taps_step + s.v_row0 * TAP_ROW, .n = q.n, .pos0 = s.v_pos0 };
+        nr += 1;
+    }
+    return .{ .runs = runs[0..nr], .active = active[0..na] };
+}
+/// TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS / _CONTEXT's defaults: at 12 streams and 2,048 tokens of mean context, the block
+pub const plain_streams: usize = 12;
+pub const plain_context: usize = 2048;
+/// Where a draft call's streams draft none: at least `streams` of them whose mean context is at least `context`
+pub const Plain = struct {
+    streams: usize = plain_streams,
+    context: usize = plain_context,
+    /// Whether `n` streams whose contexts sum to `positions` run plain.
+    pub fn holds(p: Plain, n: usize, positions: u64) bool {
+        if (p.streams == 0 or p.context == 0 or n == 0 or n < p.streams) return false;
+        return positions >= @as(u64, p.context) * n;
+    }
+};
+/// The rank engine's byte gather for --tp 2 (fabric/tp's Mailbox.allGatherBytes behind it): `mine` (inside `all`) of
+pub const Exchange = struct {
+    ctx: *anyopaque,
+    gather: *const fn (ctx: *anyopaque, mine: u64, all: u64, n: usize, stream: cuda.abi.Stream) anyerror!void,
+    check: *const fn (ctx: *anyopaque) anyerror!void,
+};
+/// Context runs: `n` tap rows at `taps` (consecutive), positions pos0.., into `ring`.
+pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64 };
+/// Data-parallel stream partition across 2 ranks for `S` active streams in blockPass:
+pub const Split = struct { off: usize, count: usize, half: usize, dp: bool };
+pub fn splitStreams(world: usize, rank: usize, S: usize, dp_ok: bool) Split {
+    if (world == 2 and S >= 2 and dp_ok) {
+        const half = (S + 1) / 2;
+        return .{
+            .off = if (rank == 0) 0 else half,
+            .count = if (rank == 0) half else S - half,
+            .half = half,
+            .dp = true,
+        };
+    }
+    return .{ .off = 0, .count = S, .half = S, .dp = false };
+}
+/// Pinned async ingest, graph cache, parallel select, deferred ack.
+pub fn overlapOptOn() bool {
+    return true;
+}
+
+pub const CopySpan = graph.CopySpan;
+pub const coalesceRuns = graph.coalesceRuns;
+pub const IngestGraphKey = graph.IngestGraphKey;
+pub const IngestGraphCache = graph.IngestGraphCache;
+pub const BlockGraphKey = graph.BlockGraphKey;
+pub const BlockGraphCache = graph.BlockGraphCache;
+pub const Drafter = struct {
+    gpa: std.mem.Allocator,
+    d: *const cuda.Driver,
+    module: cuda.Module,
+    mm_module: cuda.Module,
+    k: Kernels,
+    mk: mm.Kernels,
+    weights: cuda.DeviceBuffer,
+    layers: [LAYERS]LayerW = undefined,
+    fc: Lin = undefined,
+    hproj: Lin = undefined,
+    /// A model.fitq drafter's FITQ kernels, uploads, and planned tables (null: bf16).
+    kit: ?*fp.Kit = null,
+    hnorm: u64 = 0,
+    norm: u64 = 0,
+    pred: []u16 = &.{}, // the selector's codebooks, bf16 [VOCAB][RANK] (host: it reads 16 rows a draft)
+    succ: []u16 = &.{},
+    temp: f64 = 1.0, // the selector's softmax temperature for the drafts' chances
+    tap_rows: usize, // taps_prefill's rows: a prompt chunk's at most
+    scratch: cuda.DeviceBuffer = undefined,
+    rounds: u64 = 0, // verify rounds so far: a slot's rows are still in taps_step while its v_step is the latest
+    cursor: usize = 0, // taps_step's next free row in this round
+    lost: u64 = 0, // drafts whose verify rows were gone (their context restarted)
+    calls: u64 = 0,
+    log: u64 = 0,
+    tip: bool = false, // TF_FLASHNEXT_DFLASH2_KERNELS=0: the tip's kernels and launches (A/B runs; mk.tip the same: bf1
+    plain: Plain = .{}, // TF_FLASHNEXT_DFLASH2_PLAIN_*: where a round's streams draft none
+    asks: u64 = 0, // the lanes' draft calls (TF_FLASHNEXT_DEPTH_LOG=2 counts them)
+    plain_asks: u64 = 0, // and those the plain rule made plain
+    mma: bool = false, // TF_FLASHNEXT_DFLASH2_ATTN_MMA (default on): the block's attention past 512 keys on tensor core
+    head64: bool = true, // TF_FLASHNEXT_DFLASH2_HEAD64 (default on): compact pred rows (skip slot 0) + 2x<=64 _8p FITQ
+    // --tp 2: this rank's half of the target's vocabulary heads its drafts; each row's 16 best a half, exchanged
+    world: usize = 1,
+    rank: usize = 0,
+    exchange: ?Exchange = null,
+    xg: ?cuda.DeviceBuffer = null, // [world][rows][CW]: every rank's 16 best a row, in rank order
+    cand_ranks: []i32 = &.{}, // xg on the host, merged into cand as one card's
+    // device scratch (carved by dflash_load)
+    x: u64 = 0,
+    y: u64 = 0,
+    y2: u64 = 0,
+    dyn: u64 = 0,
+    qkv: u64 = 0,
+    q: u64 = 0,
+    kb: u64 = 0,
+    vb: u64 = 0,
+    att: u64 = 0,
+    a: u64 = 0,
+    gu: u64 = 0,
+    act: u64 = 0,
+    g: u64 = 0,
+    logits: u64 = 0,
+    part: u64 = 0,
+    cin: u64 = 0,
+    c1: u64 = 0,
+    ctx: u64 = 0,
+    ckv: u64 = 0,
+    taps_step: u64 = 0,
+    taps_prefill: u64 = 0,
+    ids: u64 = 0,
+    bpos: u64 = 0,
+    rings: u64 = 0,
+    starts: u64 = 0,
+    froms: u64 = 0,
+    cpos: u64 = 0,
+    crings: u64 = 0,
+    gtk: u64 = 0,
+    pv: u64 = 0,
+    pi: u64 = 0,
+    pm: u64 = 0,
+    pl: u64 = 0,
+    pacc: u64 = 0,
+    // host tables
+    h_ids: [MAX_M]i32 = undefined,
+    h_bpos: [MAX_M]i32 = undefined,
+    h_rings: [MAX_S]u64 = undefined,
+    h_starts: [MAX_S]i64 = undefined,
+    h_froms: [MAX_S]i64 = undefined,
+    h_cpos: []i64 = &.{},
+    h_crings: []u64 = &.{},
+    cand: []i32 = &.{}, // candidates [MAX_M][CW]
+    gh: []f32 = &.{}, // the selector's hidden projections [MAX_M][RANK]
+    h_dl: ?cuda.HostBuffer = null, // pinned download staging for cand/cand_ranks + gh (single sync on rank 0)
+    h_ul: ?cuda.HostBuffer = null, // pinned upload staging for blockPass tables (ids, bpos, rings, starts, froms)
+    h_ingest_ul: ?cuda.HostBuffer = null, // pinned upload staging for ingest tables (cpos, crings)
+    dl_done: ?cuda.Event = null, // signaled right after downloadAsync so keepMany can overlap host select()
+    block_graphs: BlockGraphCache = .{}, // DF-5: CUDA-graphed dflash_block.pass executables keyed by (S, attn_mode, dp,
+    block_graphs_gen: u64 = 0, // last e.fitq.gen seen; mismatch clears stale block graphs immediately
+    ingest_graphs: IngestGraphCache = .{}, // B3: CUDA-graphed dflash_block.ingestPass executables keyed by (n, kit_gen)
+    ingest_graphs_gen: u64 = 0,
+    graph_off: bool = false, // set true if CUDA graph capture fails so passes fall back cleanly to eager
+    p5: ?*@import("dflash_p5.zig").State = null,
+    pub const load = @import("dflash_load.zig").load;
+    pub fn deinit(dr: *Drafter) void {
+        dr.block_graphs.clear();
+        dr.ingest_graphs.clear();
+        if (dr.p5) |p| p.deinit(dr.gpa);
+        if (dr.kit) |kit| kit.deinit(dr.gpa);
+        dr.scratch.free();
+        dr.weights.free();
+        dr.module.unload();
+        dr.mm_module.unload();
+        if (dr.xg) |*b| b.free();
+        if (dr.h_dl) |*b| b.free();
+        if (dr.h_ul) |*b| b.free();
+        if (dr.h_ingest_ul) |*b| b.free();
+        if (dr.dl_done) |*ev| ev.deinit();
+        const g = dr.gpa;
+        g.free(dr.pred);
+        g.free(dr.succ);
+        g.free(dr.h_cpos);
+        g.free(dr.h_crings);
+        g.free(dr.cand);
+        g.free(dr.cand_ranks);
+        g.free(dr.gh);
+        g.destroy(dr);
+    }
+
+    /// --tp 2 (copied on both ranks): the target's head covers this rank's vocabulary rows [rank * VOCAB / world, +
+    pub fn splitVocab(dr: *Drafter, world: usize, rank: usize, x: Exchange) !void {
+        if (world != 2 or rank >= world) return error.BadRank;
+        var xg = try cuda.DeviceBuffer.alloc(dr.d, world * MAX_M * CW * 4);
+        errdefer xg.free();
+        dr.cand_ranks = try dr.gpa.alloc(i32, world * MAX_M * CW);
+        dr.xg = xg;
+        dr.world = world;
+        dr.rank = rank;
+        dr.exchange = x;
+    }
+
+    /// Where a prompt chunk's taps go (rows from 0).
+    pub fn promptTaps(dr: *const Drafter) taps_mod.Taps {
+        return .{ .f = dr.k.tap, .out = dr.taps_prefill };
+    }
+
+    /// Where the next verify pass's taps go: this round's next free rows.
+    pub fn stepTaps(dr: *const Drafter) taps_mod.Taps {
+        return .{ .f = dr.k.tap, .out = dr.taps_step + dr.cursor * TAP_ROW };
+    }
+
+    /// A new verify round: its windows' taps start at taps_step's first row, the last round's rows retired.
+    pub fn beginRound(dr: *Drafter) void {
+        dr.rounds += 1;
+        dr.cursor = 0;
+    }
+
+    /// A verify wrote `rows` tap rows at the cursor for `slot`'s positions pos0..: they stay until the next round.
+    pub fn noteVerify(dr: *Drafter, slot: *Slot, rows: usize, pos0: usize) !void {
+        if (dr.cursor + rows > STEP_ROWS) return error.DrafterRoundTooWide;
+        slot.v_step = dr.rounds;
+        slot.v_row0 = dr.cursor;
+        slot.v_rows = rows;
+        slot.v_pos0 = @intCast(pos0);
+        dr.cursor += rows;
+    }
+
+    /// Whether the next verify's `rows` taps fit this round's rows.
+    pub fn fits(dr: *const Drafter, rows: usize) bool {
+        return dr.cursor + rows <= STEP_ROWS;
+    }
+
+    /// A fresh sequence on `slot` whose rows are tapped from position `from` (0, or a kept prompt state's).
+    pub fn restart(_: *Drafter, slot: *Slot, from: usize) void {
+        slot.from = @intCast(from);
+        slot.v_rows = 0;
+    }
+
+    /// A prompt chunk on `slot` (rows start.. of a `len`-id prompt, taps in taps_prefill): those in the last window.
+    pub fn prompt(dr: *Drafter, stream: cuda.Stream, slot: *Slot, start: usize, rows: usize, len: usize) !void {
+        return dr.promptAt(stream, slot, 0, start, rows, len);
+    }
+
+    /// `prompt` for a chunk whose taps start at row `row0` of taps_prefill (several streams' chunks in one pass).
+    pub fn promptAt(dr: *Drafter, stream: cuda.Stream, slot: *Slot, row0: usize, start: usize, rows: usize, len: usize) !void {
+        const run = (try promptRun(slot.ring.ptr, dr.taps_prefill + row0 * TAP_ROW, start, rows, len, dr.tap_rows)) orelse return;
+        try dr.ingest(stream, &.{run});
+    }
+
+    /// The runs' rows through fc, the hidden norm and each layer's k, v into their rings.
+    pub fn ingest(dr: *Drafter, stream: cuda.Stream, runs: []const Run) !void {
+        var n: usize = 0;
+        for (runs) |r| n += r.n;
+        if (n == 0) return;
+        if (n > MAX_CTX) return error.DrafterContextTooWide;
+        if (overlapOptOn() and runs.len <= MAX_S) {
+            var spans: [MAX_S]CopySpan = undefined;
+            for (coalesceRuns(runs, &spans)) |sp| {
+                try block.copy(stream, dr.cin + sp.dst_row * TAP_ROW, sp.taps, sp.n * TAP_ROW);
+            }
+            const half_bytes = MAX_CTX * 8;
+            if (dr.h_ingest_ul == null) dr.h_ingest_ul = try cuda.HostBuffer.alloc(dr.d, half_bytes * 2);
+            const ul = dr.h_ingest_ul.?.bytes;
+            const p_cpos: [*]i64 = @ptrCast(@alignCast(ul.ptr));
+            const p_crings: [*]u64 = @ptrCast(@alignCast(ul.ptr + half_bytes));
+            var row: usize = 0;
+            for (runs) |r| {
+                for (0..r.n) |j| {
+                    p_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
+                    p_crings[row + j] = r.ring;
+                }
+                row += r.n;
+            }
+            try block.upload(stream, dr.cpos, ul[0 .. n * 8]);
+            try block.upload(stream, dr.crings, ul[half_bytes..][0 .. n * 8]);
+            try block.ingestPassCached(dr, stream, n);
+            return;
+        }
+        var row: usize = 0;
+        for (runs) |r| {
+            try block.copy(stream, dr.cin + row * TAP_ROW, r.taps, r.n * TAP_ROW);
+            for (0..r.n) |j| {
+                dr.h_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
+                dr.h_crings[row + j] = r.ring;
+            }
+            row += r.n;
+        }
+        try block.upload(stream, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..n]));
+        try block.upload(stream, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..n]));
+        try block.ingestPass(dr, stream, n);
+    }
+
+    /// In-flight DFlash2 block pass queued up through downloadAsync + dl_done event (before host select).
+    pub const PendingDraft = struct {
+        active: []const Req = &.{},
+        M: usize = 0,
+        p_rows: usize = BLOCK - 1,
+        cbytes: usize = 0,
+        gbytes: usize = 0,
+    };
+
+    /// Kept rows into each context, then one block pass for the proposing streams (up to MAX_S): up to 7 drafts.
+    pub fn draft(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, reqs: []const Req) !void {
+        var chosen: [MAX_S]Req = undefined;
+        const pending = try dr.draftBegin(Tri, e, tri, reqs, &chosen);
+        try dr.draftFinish(pending);
+    }
+
+    /// Queue ingest + blockPass + async downloads + dl_done event without blocking the host stream.
+    pub fn draftBegin(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, reqs: []const Req, chosen: *[MAX_S]Req) !PendingDraft {
+        if (reqs.len == 0) return .{};
+        if (reqs.len > MAX_S) return error.TooManyStreams;
+        const stream = e.stream.*;
+        var runs: [MAX_S]Run = undefined;
+        const sorted = sort(dr.rounds, dr.taps_step, reqs, &runs, chosen, &dr.lost);
+        try dr.ingest(stream, sorted.runs);
+        const active = sorted.active;
+        if (active.len == 0) return .{};
+        const S = active.len;
+        var p_rows: usize = 1;
+        for (active, 0..) |q, i| {
+            dr.stage(i, q.slot.ring.ptr, q.pos, q.slot.from, q.anchor);
+            const d_req: usize = if (q.depth == 0 or q.depth > BLOCK - 1) BLOCK - 1 else q.depth;
+            if (d_req > p_rows) p_rows = d_req;
+        }
+        const M = S * (if (dr.head64) p_rows else BLOCK);
+        try dr.blockPass(Tri, e, tri, S, p_rows);
+        const single_cand = dr.world == 1;
+        const cbytes = (if (single_cand) M * CW else dr.world * M * CW) * 4;
+        const gbytes = M * RANK * 4;
+        const need_dl = cbytes + gbytes;
+        if (dr.h_dl == null or dr.h_dl.?.bytes.len < need_dl) {
+            if (dr.h_dl) |*b| b.free();
+            dr.h_dl = null;
+            const cap_dl = @max(need_dl, dr.world * MAX_M * CW * 4 + MAX_M * RANK * 4);
+            dr.h_dl = try cuda.HostBuffer.alloc(dr.d, cap_dl);
+        }
+        const dl = dr.h_dl.?.bytes;
+        try block.downloadAsync(stream, dl[0..cbytes], if (single_cand) dr.gtk else dr.xg.?.ptr);
+        try block.downloadAsync(stream, dl[cbytes..][0..gbytes], dr.g);
+        if (dr.dl_done == null) dr.dl_done = try cuda.Event.init(dr.d, false);
+        try dr.dl_done.?.record(stream);
+        return .{ .active = active, .M = M, .p_rows = p_rows, .cbytes = cbytes, .gbytes = gbytes };
+    }
+
+    /// Wait only for `dl_done` (allowing later GPU work like keepMany to overlap), then merge & run path selection.
+    pub fn draftFinish(dr: *Drafter, p: PendingDraft) !void {
+        if (p.active.len == 0) return;
+        try dr.dl_done.?.synchronize();
+        if (dr.world > 1) try dr.exchange.?.check(dr.exchange.?.ctx);
+        const dl = dr.h_dl.?.bytes;
+        const dl_i32: [*]const i32 = @ptrCast(@alignCast(dl.ptr));
+        const cand_view: []const i32 = if (dr.world == 1)
+            dl_i32[0 .. p.M * CW]
+        else blk: {
+            ranks.merge(dr.world, p.M, dl_i32[0 .. dr.world * p.M * CW], dr.cand);
+            break :blk dr.cand[0 .. p.M * CW];
+        };
+        const dl_f32: [*]const f32 = @ptrCast(@alignCast(dl.ptr + p.cbytes));
+        select.selectBatch(dr, cand_view, dl_f32[0 .. p.M * RANK], p.active, p.p_rows);
+        if (dr.log > dr.calls) for (p.active) |q| std.log.info("dflash2 round {d}: pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.pos, q.n, q.anchor, q.out.* });
+        if (dr.calls % 1024 == 1023) std.log.info("dflash2: {d} block passes, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
+        dr.calls += 1;
+    }
+
+    /// Block row `i`'s stream: its ring, its anchor at `pos`, its context from `from`.
+    fn stage(dr: *Drafter, i: usize, ring: u64, pos: i64, from: i64, anchor: u32) void {
+        dr.h_rings[i] = ring;
+        dr.h_starts[i] = pos;
+        dr.h_froms[i] = from;
+        for (0..BLOCK) |t| {
+            dr.h_ids[i * BLOCK + t] = @intCast(if (t == 0) anchor else MASK);
+            dr.h_bpos[i * BLOCK + t] = @intCast(pos + @as(i64, @intCast(t)));
+        }
+    }
+
+    /// The staged rows' tables onto the device (via pinned staging), then the block pass for `S` streams.
+    fn blockPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize) !void {
+        const stream = e.stream.*;
+        const sp = splitStreams(dr.world, dr.rank, S, !dr.tip and e.model().head.fitq != null);
+        const my_s = sp.count;
+        const my_m = my_s * BLOCK;
+        const off_m = sp.off * BLOCK;
+        const ul_cap = MAX_M * 4 + MAX_M * 4 + MAX_S * 8 * 3;
+        if (dr.h_ul == null) dr.h_ul = try cuda.HostBuffer.alloc(dr.d, ul_cap);
+        const ul = dr.h_ul.?.bytes;
+        const b_ids = my_m * 4;
+        const b_bpos = my_m * 4;
+        const b_s = my_s * 8;
+        const o1 = b_ids;
+        const o2 = o1 + b_bpos;
+        const o3 = o2 + b_s;
+        const o4 = o3 + b_s;
+        @memcpy(ul[0..b_ids], std.mem.sliceAsBytes(dr.h_ids[off_m..][0..my_m]));
+        @memcpy(ul[o1..][0..b_bpos], std.mem.sliceAsBytes(dr.h_bpos[off_m..][0..my_m]));
+        @memcpy(ul[o2..][0..b_s], std.mem.sliceAsBytes(dr.h_rings[sp.off..][0..my_s]));
+        @memcpy(ul[o3..][0..b_s], std.mem.sliceAsBytes(dr.h_starts[sp.off..][0..my_s]));
+        @memcpy(ul[o4..][0..b_s], std.mem.sliceAsBytes(dr.h_froms[sp.off..][0..my_s]));
+        try block.upload(stream, dr.ids, ul[0..b_ids]);
+        try block.upload(stream, dr.bpos, ul[o1..][0..b_bpos]);
+        try block.upload(stream, dr.rings, ul[o2..][0..b_s]);
+        try block.upload(stream, dr.starts, ul[o3..][0..b_s]);
+        try block.upload(stream, dr.froms, ul[o4..][0..b_s]);
+        try block.pass(dr, Tri, e, tri, S, p_rows, sp);
+    }
+
+    /// --tp 2, rank 1: rank 0's drafter call from its lanes (dflash_frame), `slots[w]` lane w's ring.
+    pub fn replay(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, lanes: []const frame.Lane, slots: []const *Slot) !void {
+        if (lanes.len != slots.len) return error.BadDrafterLane;
+        if (lanes.len > MAX_S) return error.TooManyStreams;
+        var runs: [MAX_S]Run = undefined;
+        const got = replayRuns(dr.taps_step, lanes, slots, &runs);
+        try dr.ingest(e.stream.*, got);
+        var S: usize = 0;
+        var p_rows: usize = 1;
+        for (lanes, slots) |l, s| if (l.flags & frame.propose != 0) {
+            dr.stage(S, s.ring.ptr, l.pos, l.from, l.anchor);
+            const d_req = frame.laneDepth(l.flags);
+            if (d_req > p_rows) p_rows = d_req;
+            S += 1;
+        };
+        if (S == 0) return;
+        try dr.blockPass(Tri, e, tri, S, p_rows);
+        dr.calls += 1;
+    }
+};
+
+/// Rank 1's context runs for rank 0's lanes, each ring's start set as rank 0 left it: a lane's kept rows at its taps
+pub fn replayRuns(taps_step: u64, lanes: []const frame.Lane, slots: []const *Slot, runs: *[MAX_S]Run) []const Run {
+    var n: usize = 0;
+    for (lanes, slots) |l, s| {
+        s.from = l.from;
+        if (l.kept == 0) continue;
+        runs[n] = .{ .ring = s.ring.ptr, .taps = taps_step + @as(u64, l.taps_row) * TAP_ROW, .n = l.kept, .pos0 = l.pos - l.kept };
+        n += 1;
+    }
+    return runs[0..n];
+}
+
+/// Prompt context retained in the window; cap is the prompt tap buffer's rows.
+pub fn promptRun(ring: u64, taps: u64, start: usize, rows: usize, len: usize, cap: usize) !?Run {
+    if (start > len or rows > len - start) return error.BadPromptContext;
+    if (rows > cap) return error.DrafterContextTooWide;
+    const keep_from = len -| @as(usize, @intCast(WIN));
+    if (start + rows <= keep_from) return null;
+    const lo = keep_from -| start;
+    return .{ .ring = ring, .taps = taps + lo * TAP_ROW, .n = rows - lo, .pos0 = @intCast(start + lo) };
+}
+
+
+test {
+    _ = @import("dflash_test.zig");
+}

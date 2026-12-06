@@ -33,6 +33,7 @@ pub const Prompt = struct {
     last: Buf = undefined, // the last chunk's streams before the final mixer (each segment's own)
     gu32: mtl.Pipeline,
     wide: ?*prompt_w.Wide = null, // weights at other widths than 6/32 (prompt_w.zig)
+    fitq: ?*@import("fitq_prompt.zig").Fitq = null, // a FITQ file's matrices at the chunk's rows (fitq_prompt.zig)
     fsr_width: variants.Experts = .{ .gu = .{ 6, 32, 6, 32 }, .down = .{ 6, 32, 6, 32 } },
     fused_gu: bool = true, // the experts' gate and up products and activation in one pass (same bits)
     expert_bm: usize = 0, // expert tile rows (0: by the average rows an expert)
@@ -62,10 +63,42 @@ pub const Prompt = struct {
     b: struct { ids: Buf, pids: Buf, h: [2]Buf, ssp: Buf, normed: Buf, dn: Buf, hact: Buf, inj_a: Buf, inj_m: Buf, up: Buf, mixed: Buf, p: Buf, gout: Buf, branch: Buf, cso: Buf, q: Buf, kout: Buf, iq: Buf, po: Buf, pm: Buf, aout: Buf, pos: Buf, pos3: Buf, nk: Buf, zeros: Buf, kvmeta: Buf, lg: Buf, pick: Buf, wts: Buf, cnt: Buf, off: Buf, cur: Buf, row_of: Buf, xs: Buf, g: Buf, u: Buf, a: Buf, ds: Buf, sg: Buf, su: Buf, sa: Buf, ydown: Buf, emb: Buf, kvp: Buf, gated: Buf, hout: Buf, cin: Buf, rows: Buf, part: Buf, qn: Buf, kn: Buf, v: Buf, gg: Buf, beta: Buf, ys: Buf, mids: Buf, n_add: Buf },
 
     pub fn init(r: *Run, dir: []const u8, header: []const u8) !Prompt {
-        var p: Prompt = undefined; // every field is set below: `undefined` skips the declared defaults
+        var p = try kernels(r, header);
+        try r.indexFile(try std.fmt.allocPrintSentinel(r.arena, "{s}/pack_mlx.safetensors", .{dir}, 0));
+        for (0..LAYERS) |i| {
+            const kind = if (i % 4 != 3) "gdn" else "att";
+            const o_name = if (i % 4 != 3) "out" else "o";
+            const in_name = if (i % 4 != 3) "in" else "proj";
+            for (0..3) |k| {
+                const suf = [_][]const u8{ "mw", "ms", "mb" };
+                p.proj[i][k] = try r.loadf("L{d}.{s}.{s}.{s}", .{ i, kind, in_name, suf[k] });
+                p.out[i][k] = try r.loadf("L{d}.{s}.{s}.{s}", .{ i, kind, o_name, suf[k] });
+            }
+        }
+        p.ple_kv = .{ try r.load("ple.kv.mw"), try r.load("ple.kv.ms"), try r.load("ple.kv.mb") };
+        if (r.indexFile(try std.fmt.allocPrintSentinel(r.arena, "{s}/pack_mtp_mlx.safetensors", .{dir}, 0))) |_| {
+            var w: [3][3]Buf = undefined;
+            for ([_][]const u8{ "mtp.att.proj", "mtp.fce", "mtp.fch" }, 0..) |name, i| {
+                for ([_][]const u8{ "mw", "ms", "mb" }, 0..) |suf, k| w[i][k] = try r.loadf("{s}.{s}", .{ name, suf });
+            }
+            p.mtp_w = w;
+        } else |_| {}
+        try p.planes();
+        return p;
+    }
+
+    /// A FITQ file's prompt (fitq_prompt.zig): these kernels, the file's matrices through `fitq`.
+    pub const initFitq = @import("fitq_prompt.zig").init;
+
+    /// The chunk graph's kernels and settings; the weights (proj, out, ple_kv, mtp_w) and planes are the caller's.
+    pub fn kernels(r: *Run, header: []const u8) !Prompt {
+        var p: Prompt = undefined; // every field is set below or by the caller: `undefined` skips the declared defaults
         p.r = r;
         p.tfq3_meta = null;
         p.tfq3_cnt = null;
+        p.fitq = null;
+        p.mtp_w = null;
+        p.expert_bm = 0;
         p.fsr_width = .{ .gu = .{ 6, 32, 6, 32 }, .down = .{ 6, 32, 6, 32 } };
         p.wide = null;
         p.skip = 0;
@@ -105,36 +138,24 @@ pub const Prompt = struct {
         p.gdn.pipe = try r.ownResource(try mtl.Pipeline.init(r.device, dlib, try std.fmt.allocPrintSentinel(r.arena, "{s}", .{gs.v.name}, 0), false));
         p.gdn_grid = gs.grid;
         p.gdn_tg = gs.tg;
-        try r.indexFile(try std.fmt.allocPrintSentinel(r.arena, "{s}/pack_mlx.safetensors", .{dir}, 0));
-        for (0..LAYERS) |i| {
-            const kind = if (i % 4 != 3) "gdn" else "att";
-            const o_name = if (i % 4 != 3) "out" else "o";
-            const in_name = if (i % 4 != 3) "in" else "proj";
-            for (0..3) |k| {
-                const suf = [_][]const u8{ "mw", "ms", "mb" };
-                p.proj[i][k] = try r.loadf("L{d}.{s}.{s}.{s}", .{ i, kind, in_name, suf[k] });
-                p.out[i][k] = try r.loadf("L{d}.{s}.{s}.{s}", .{ i, kind, o_name, suf[k] });
-            }
+        return p;
+    }
+
+    /// The chunk's buffers, selection and segment state (Prompt.init's last step).
+    pub fn planes(p: *Prompt) !void {
+        return p.planesRows(PMAX);
+    }
+
+    /// `planes` for chunks of up to R rows (the slice check's smaller chunks; the engine's are PMAX).
+    pub fn planesRows(p: *Prompt, comptime R: usize) !void {
+        p.b = try buffersRows(p.r, R);
+        if (p.r.tfq3 != null) {
+            p.tfq3_meta = .{ .b = try p.r.buffer(@as(usize, tfq3.max_prefill_tiles) * 4) };
+            p.tfq3_cnt = .{ .b = try p.r.buffer(16) };
         }
-        p.ple_kv = .{ try r.load("ple.kv.mw"), try r.load("ple.kv.ms"), try r.load("ple.kv.mb") };
-        p.mtp_w = null;
-        p.expert_bm = 0;
-        if (r.indexFile(try std.fmt.allocPrintSentinel(r.arena, "{s}/pack_mtp_mlx.safetensors", .{dir}, 0))) |_| {
-            var w: [3][3]Buf = undefined;
-            for ([_][]const u8{ "mtp.att.proj", "mtp.fce", "mtp.fch" }, 0..) |name, i| {
-                for ([_][]const u8{ "mw", "ms", "mb" }, 0..) |suf, k| w[i][k] = try r.loadf("{s}.{s}", .{ name, suf });
-            }
-            p.mtp_w = w;
-        } else |_| {}
-        p.b = try buffers(r);
-        if (r.tfq3 != null) {
-            p.tfq3_meta = .{ .b = try r.buffer(@as(usize, tfq3.max_prefill_tiles) * 4) };
-            p.tfq3_cnt = .{ .b = try r.buffer(16) };
-        }
-        p.sel = try Select.init(r, PMAX);
+        p.sel = try Select.init(p.r, R);
         p.seg_queue = null;
         p.last = p.b.h[0];
-        return p;
     }
 
     /// Another staggered segment's prompt: the same kernels and weights, its own buffers, selection and queue.
@@ -153,7 +174,12 @@ pub const Prompt = struct {
 
     /// A prompt's own buffers for chunks of up to PMAX rows (each staggered segment has its own set).
     pub fn buffers(r: anytype) !@FieldType(Prompt, "b") {
-        const sizes = @import("flashnext_memory").prompt.sizes;
+        return buffersRows(r, PMAX);
+    }
+
+    /// `buffers` for chunks of up to R rows.
+    pub fn buffersRows(r: anytype, comptime R: usize) !@FieldType(Prompt, "b") {
+        const sizes = @import("flashnext_memory").prompt.sizesFor(R).v;
         var out: @FieldType(Prompt, "b") = undefined;
         inline for (@typeInfo(@TypeOf(out)).@"struct".field_names) |name| {
             const n = @field(sizes, name);
@@ -183,6 +209,7 @@ pub const Prompt = struct {
     /// y[rows, n] (row stride ldy, 0: n) = x[rows, k] W^T, W 6-bit g32 in MLX's layout.
     pub fn qmm(p: *Prompt, x: Buf, w: [3]Buf, k: usize, n: usize, rows: usize, y: Buf, ldy: usize) void {
         if (p.skip & 8 != 0) return;
+        if (p.fitq) |f| return f.qmm(p, x, w, k, n, rows, y, ldy);
         if (p.wide) |wd| if (wd.wide(w[0])) |ww| return prompt_w.qmm(p, wd, ww, x, w, k, n, rows, y, ldy);
         const tall = p.tall_tiles and rows >= 512;
         p.bind(if (tall) p.qmm6_128 else p.qmm6, &.{ w[0], w[1], w[2], x });
@@ -226,6 +253,7 @@ pub const Prompt = struct {
     /// The block input from streams hn (after hc_norm wrote b.ssp): normed, down + inject, act, up, the stream mix.
     pub fn hc(p: *Prompt, m: *Model, hn: Buf, w: Hc, rows: usize, inj: Buf) void {
         if (p.skip & 16 != 0) return;
+        if (w.fitq) |h| return p.fitq.?.hc(p, m, hn, h, rows, inj);
         const b = &p.b;
         const nd = w.dw.b.length() / (WIDE * (if (w.w) |hw| hw[0][0] else 6) / 8); // the down rows (+ inject rows)
         p.bind(p.pl[0], &.{ hn, b.ssp, w.scale, m.t.eps, b.normed });
@@ -265,7 +293,12 @@ pub const Prompt = struct {
         const b = &p.b;
         const r = p.r;
         const pairs = rows * 10;
+        const fq = L.fitq_ex; // a FITQ file's experts (fitq_prompt.zig): the routed pairs sorted, the shared expert
         if (p.skip & 32 != 0) {
+            if (fq) |x| {
+                if (p.skip & 1 == 0) try p.fitq.?.routed(p, x, pairs);
+                return;
+            }
             p.gather(b.xs, L.ex[0..3], D, 640, pairs, b.g);
             p.gather(b.xs, L.ex[3..6], D, 640, pairs, b.u);
             p.gather(b.a, L.ex[12..15], 640, D, pairs, b.ds);
@@ -296,7 +329,9 @@ pub const Prompt = struct {
             r.enc.dispatchThreads(mtl.Size.of(D / 8, pairs, 1), mtl.Size.of(64, 1, 1));
             p.barrier();
         }
-        if (L.tfq3) |*tl| {
+        if (fq) |x| {
+            if (p.skip & 1 == 0) try p.fitq.?.routed(p, x, pairs);
+        } else if (L.tfq3) |*tl| {
             if (p.skip & 1 == 0) tfq3.dispatch.moePrefill(r.tfq3.?, r, tl, b.xs, b.off, b.a, b.ds, p.tfq3_meta.?, p.tfq3_cnt.?, pairs);
         } else {
             if (p.fused_gu) p.gatherGU(b.xs, L.ex[0..3], L.ex[3..6], D, 640, pairs, b.a) else {
@@ -314,6 +349,7 @@ pub const Prompt = struct {
             p.barrier();
         }
         if (p.skip & 512 != 0) return;
+        if (fq) |x| return p.fitq.?.shared(p, x, rows);
         p.qmm(b.mixed, .{ L.ex[6], L.ex[7], L.ex[8] }, D, 640, rows, b.sg, 0);
         p.qmm(b.mixed, .{ L.ex[9], L.ex[10], L.ex[11] }, D, 640, rows, b.su, 0);
         p.bind(p.pl[8], &.{ b.sg, b.su, b.sa });
@@ -367,6 +403,9 @@ pub const Prompt = struct {
 
     /// chunkN, with each DeltaNet layer also writing its state after each of `marks` rows (ascending, 1..n) to m.marks.
     pub const chunkMarked = @import("replay_prompt_chunks.zig").chunkMarked;
+
+    /// The slice check's chunk form: one layer over a prompt chunk from given input streams.
+    pub const chunkSlice = @import("replay_prompt_chunks.zig").chunkSlice;
 
     /// Speed-up mode's prefill: a chunk's rows split across two Macs (tp.zig).
     pub const chunkPair = @import("replay_prompt_chunks.zig").chunkPair;

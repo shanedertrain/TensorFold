@@ -1,4 +1,4 @@
-//! Bounded Linux TCP control channel. Tensor bytes travel over NCCL; this channel owns command order and peer EOF.
+//! Bounded Linux TCP control channel. Tensor bytes travel over the ranks' exchange; this channel owns command order and
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("sys");
@@ -7,7 +7,7 @@ const net = std.Io.net;
 const auth = platform.rank_auth;
 
 pub const max_payload = 1 << 20;
-pub const Kind = enum(u32) { hello = 1, ready, create, forward, round, drop_seq, save, restore, drop_snap, stop, ack, verify, keep, media, verify_many };
+pub const Kind = enum(u32) { hello = 1, ready, create, forward, round, drop_seq, save, restore, drop_snap, stop, ack, keep, media, pair_forward, shared_forward };
 pub const Header = struct {
     kind: Kind,
     sequence: u64 = 0,

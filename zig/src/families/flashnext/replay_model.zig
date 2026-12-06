@@ -42,6 +42,7 @@ pub const Model = struct {
     head: Lane,
     embed: [3]Buf,
     embed_w: ?[2]usize = null, // the embedding's width when not 6/32
+    fitq_embed: ?@import("fitq_seam.zig").Embed = null, // a FITQ file's int8row embedding (`embed` unused)
     ple: Ple,
     t: Tmp,
     pos: usize = 0,
@@ -57,6 +58,29 @@ pub const Model = struct {
     vis: ?*const vis_prompt.VisPrompt = null, // an image prompt's rows and positions while its prompt pass runs
     bpos: ?Buf = null, // an image stream's indexer block positions [cap / 4 + 1, 3] (int32), the standard frame
     delta: i32 = 0, // and its rows past the last image rotate at their slot plus this
+    taps: ?*const @import("dflash2.zig").Taps = null, // a DFlash2 reply's taps: the passes write them (null: none)
+    stop: ?Stop = null, // the slice check's bisect (tf-mac-fitq-slice --sub): windowLayer stops after this point
+    stopped: Buf = undefined, // and the buffer holding that point's rows
+
+    /// The points inside a layer the slice check's bisect can stop after (bytes a row: Stop.rowBytes).
+    pub const Stop = enum {
+        hc_norm, mixed, proj, core, branch, hc_write, mixed2, router,
+        pub fn rowBytes(s: Stop) usize {
+            return switch (s) {
+                .hc_norm, .hc_write => WIDE * 2,
+                .mixed, .branch, .mixed2 => D * 2,
+                .proj => 16480 * 2,
+                .core => 6144 * 2,
+                .router => 513 * 4,
+            };
+        }
+    };
+
+    fn stopAt(m: *Model, s: Stop, b: Buf) !void {
+        if (m.stop != s) return;
+        m.stopped = b;
+        return error.SliceStop;
+    }
 
     pub fn reset(m: *Model) void {
         m.pos = 0;
@@ -75,12 +99,18 @@ pub const Model = struct {
         m.mtp.pooled_n = 0;
     }
 
+    /// Whether this model holds loaded MTP drafting weights (false for FITQ `--mtp omit` or slice loads without MTP).
+    pub fn hasMtp(m: *const Model) bool {
+        return m.mtp.ids_n > 0 and (m.r.fitq == null or m.mtp.fitq_ex != null);
+    }
+
     /// The replay records when this window keeps one DeltaNet state a layer (GPU-side rounds with r.gdn_kept).
     pub fn keptState(m: *const Model) ?[2]Buf {
         return if (m.r.gpu_round and m.r.gdn_kept != null) m.recs else null;
     }
 
     pub fn lane(m: *Model, x: Buf, k: usize, l: Lane, role: []const u8, y: Buf) !void {
+        if (l.fitq) |f| return m.r.fitq.?.lane(m.r, f, x, m.r.rows, y);
         if (l.rows) |d| if (m.r.tp == null) return rows_load.launch(m.r, d, role, x, m.r.rows, y);
         if (l.w) |w| return lane_w.launch(m.r, w, role, x, m.t.mdims, m.r.rows, y);
         const six = try l.recorded();
@@ -92,6 +122,7 @@ pub const Model = struct {
 
     pub fn hcProject(m: *Model, hn: Buf, hc: Hc, down: []const u8, up: []const u8, inj: Buf) !void {
         const t = &m.t;
+        if (hc.fitq) |f| return m.r.fitq.?.hc(m.r, f, hn, t.ssp, t.eps, m.r.rows, t.mixed, inj);
         if (hc.rows) |sh| if (m.r.tp == null) return rows_load.hc(
             m.r,
             sh,
@@ -112,7 +143,7 @@ pub const Model = struct {
 
     pub fn grouped(m: *Model, h: Buf, out: Buf) !void {
         const t = &m.t;
-        if (m.r.tp) |tp| return if (m.r.skip & TP_CLASS == 0) tp.combine(m.r.enc, h, t.inj_m, out, t.ssp, t.rows, m.r.rows); // TP: each rank's rows' branches
+        if (m.r.tp) |tp| return if (m.r.skip & TP_CLASS == 0) tp.combine(m.r.enc, h, t.inj_m, out, t.ssp, t.rows, m.r.rows);
         try m.r.call("q4_hc_norm_grouped#[10240]", &.{ h, t.inj_m, t.ydown, t.wts, t.lg }, &.{ out, t.ssp });
     }
 
@@ -230,25 +261,82 @@ pub const Model = struct {
         try @import("rotary_cache.zig").prepare(r, t.log2base, t.pos8, rows);
         var cur: usize = 0;
         var ce: [2]variants.Const = undefined;
-        try variants.callAs(r, "qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{t.h[0]}, variants.width(&ce, "BITS", "GS", m.embed_w));
-        var pending: enum { none, grouped } = .none;
-        for (0..LAYERS) |i| {
+        if (m.fitq_embed) |fe| r.fitq.?.embedStreams(r, fe, ids, rows, t.h[0]) else try variants.callAs(r, "qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{t.h[0]}, variants.width(&ce, "BITS", "GS", m.embed_w));
+        var pending: Pending = .none;
+        for (0..LAYERS) |i| try m.windowLayer(rows, i, &cur, &pending);
+        try m.grouped(t.h[cur], t.h[1 - cur]);
+        cur = 1 - cur;
+        m.last = t.h[cur];
+        try m.hcProject(t.h[cur], m.mix, "qa_hc_down@mix", "qa_hc_up@mix", t.inj_a);
+        if (r.tp) |tp| { // TP: this Mac's half of the vocabulary (the same kernel, half its tiles), then one swap
+            const half = HEAD_TILES / 2;
+            if (!r.fused_xsum) try r.call("lane_qmm_xsum#[2560]", &.{ t.mixed, t.mdims }, &.{t.xs});
+            const hd = try m.head.recorded();
+            try split.laneTiles(r, "lane_qmm_bytes_grouped@head", &.{ t.mixed, t.xs, hd.wq, hd.sbt, t.mdims }, t.logits, &.{.{ half * tp.rank, half }}, 1, null);
+            if (r.skip & TP_CLASS == 0) tp.argmax(r.enc, t.logits, HEAD_TILES * 32, half * 32 * tp.rank, half * 32, t.picks, t.rows, rows);
+            return;
+        }
+        try m.lane(t.mixed, D, m.head, "lane_qmm_bytes_grouped@head", t.logits);
+        r.argmax(.{ .b = t.logits.b }, .{ .b = t.vocab.b }, .{ .b = t.picks.b }, null, rows);
+    }
+
+    /// The MTP head on `rows` rows: each row's next token and the streams it follows (target or head output, row
+    pub const mtpRun = @import("replay_mtp.zig").mtpRun;
+
+    /// Encode the MTP head at its position on `rows` rows (tokens from `ids`), its draft written to `out`; meta in...
+    pub const mtpEncode = @import("replay_mtp.zig").mtpEncode;
+
+    pub const mtpMeta = @import("replay_mtp.zig").mtpMeta;
+
+    pub const mtpLayer = @import("replay_mtp.zig").mtpLayer;
+
+    /// An MTP head lane: at its widths' runs, as dense rows (r.dense), or the recorded launch.
+    pub const mtpLane = @import("replay_mtp.zig").mtpLane;
+
+    pub const mtpProject = @import("replay_mtp.zig").mtpProject;
+
+    /// Absorb `nexts.len` rows (chunks of up to MAXR) from `streams`; returns the draft after the last row.
+    pub const mtpAbsorb = @import("replay_mtp.zig").mtpAbsorb;
+
+    /// One chained draft after `draft`, from the head's last output row; its cache entry is trimmed next absorb.
+    pub const mtpChain = @import("replay_mtp.zig").mtpChain;
+
+    /// Whether the streams in t.h[cur] still owe the last layer's MoE write-back (Model.grouped).
+    pub const Pending = enum { none, grouped };
+
+    /// Layer i of a window of `rows` rows over the streams in t.h[cur_.*]: on return t.h[cur_.*] holds the streams
+    pub fn windowLayer(m: *Model, rows: usize, i: usize, cur_: *usize, pending_: *Pending) !void {
+        const r = m.r;
+        const t = &m.t;
+        var cur = cur_.*;
+        var pending = pending_.*;
+        defer {
+            cur_.* = cur;
+            pending_.* = pending;
+        }
             const L = &m.layers[i];
             if (i == 1) { // the PLE layer: write the pending MoE back, then the n-gram gate and conv
-                try m.grouped(t.h[cur], t.h[1 - cur]);
-                cur = 1 - cur;
-                pending = .none;
+                if (pending == .grouped) {
+                    try m.grouped(t.h[cur], t.h[1 - cur]);
+                    cur = 1 - cur;
+                    pending = .none;
+                }
                 const p = &m.ple;
-                var tabs: [2 + 3 * GROUPS]Buf = undefined;
-                tabs[0] = t.ple_ids;
-                tabs[1] = p.starts;
-                for (0..3 * GROUPS) |j| tabs[2 + j] = p.tables[j];
-                if (r.fsr) |stream| if (try stream.tables(r, t.ple_ids, rows)) |staged| {
-                    tabs = staged;
-                };
-                var cp: [2]variants.Const = undefined;
-                try variants.callAs(r, "qa_ple_lookup@ple", rows, &tabs, &.{t.emb}, variants.width(&cp, "BITS", "GS", p.w));
-                if (p.scale) |sc| sc.apply(r.enc, t.emb, rows * D, r.serial);
+                if (p.fitq) |tab| {
+                    // the window's ids were hashed on the host (pleIds; FITQ files run host rounds)
+                    try r.fitq.?.ple(r, tab, t.ple_ids.b.slice(u32, 16 * rows), rows, t.emb);
+                } else {
+                    var tabs: [2 + 3 * GROUPS]Buf = undefined;
+                    tabs[0] = t.ple_ids;
+                    tabs[1] = p.starts;
+                    for (0..3 * GROUPS) |j| tabs[2 + j] = p.tables[j];
+                    if (r.fsr) |stream| if (try stream.tables(r, t.ple_ids, rows)) |staged| {
+                        tabs = staged;
+                    };
+                    var cp: [2]variants.Const = undefined;
+                    try variants.callAs(r, "qa_ple_lookup@ple", rows, &tabs, &.{t.emb}, variants.width(&cp, "BITS", "GS", p.w));
+                    if (p.scale) |sc| sc.apply(r.enc, t.emb, rows * D, r.serial);
+                }
                 try m.lane(t.emb, D, p.kv, "lane_qmm_bytes_grouped@ple.kv", t.kvp);
                 try r.call("q4_ple_gate@ple", &.{ t.kvp, t.h[cur], p.ks, p.qs, p.cs, t.eps }, &.{ t.gated, .{ .b = p.cin.b, .off = PLE_TAIL * WIDE * 2 } });
                 if (r.tree) |tr| try tr.pleConv(r, &.{ p.cin, p.conv, t.gated, t.h[cur] }, &.{t.hout}) else try r.call("q4_ple_conv@ple", &.{ p.cin, p.conv, t.gated, t.h[cur] }, &.{t.hout});
@@ -259,9 +347,12 @@ pub const Model = struct {
                 try m.grouped(t.h[cur], t.h[1 - cur]);
             }
             cur = 1 - cur;
+            if (m.taps) |tp| tp.at(r, t.h[cur], rows, i, null);
+            try m.stopAt(.hc_norm, t.h[cur]);
             try m.hcProject(t.h[cur], L.ahc, "qa_hc_down@ahc", "qa_hc_up@ahc", t.inj_a);
+            try m.stopAt(.mixed, t.mixed);
             var plain = false; // speed-up mode's DeltaNet exchange made the stream update
-            if (L.linear and r.tp != null) { // TP: this Mac's 8 key heads and 24 value heads, then one partial-sum exchange
+            if (L.linear and r.tp != null) { // TP: this Mac's 8 key heads and 24 value heads, then one partial-sum
                 const tp = r.tp.?;
                 const k0: usize = tp.rank;
                 if (!r.fused_xsum) try r.call("lane_qmm_xsum#[2560]", &.{ t.mixed, t.mdims }, &.{t.xs});
@@ -279,13 +370,14 @@ pub const Model = struct {
                 const pn = tp.partNext();
                 const part: Buf = .{ .b = pn.b, .off = pn.off };
                 const po = try L.out.recorded();
-                try split.laneTiles(r, "lane_qmm_bytes_grouped@gdn.out", &.{ t.gout, t.xs, po.wq, po.sbt, t.mdims }, part, &.{.{ 0, 80 }}, 8, .{ 96 * k0, 96 }); // one kernel at every width: drafted == plain
+                try split.laneTiles(r, "lane_qmm_bytes_grouped@gdn.out", &.{ t.gout, t.xs, po.wq, po.sbt, t.mdims }, part, &.{.{ 0, 80 }}, 8, .{ 96 * k0, 96 });
                 if (r.skip & TP_CLASS == 0) { // the partials' sum and the stream update in the exchange's launch
                     tp.plain(r.enc, t.h[cur], t.inj_a, t.h[1 - cur], t.ssp, t.rows, rows);
                     plain = true;
                 }
             } else if (L.linear) {
                 try m.lane(t.mixed, D, L.proj, "lane_qmm_bytes_grouped@gdn.in", t.p);
+                try m.stopAt(.proj, t.p);
                 const a = m.state;
                 const cs_in: Buf = .{ .b = L.cs[a].b, .off = L.cs[a].off + m.state_row * CS_ROW };
                 const so_in: Buf = .{ .b = L.so[a].b, .off = L.so[a].off + m.state_row * SO_ROW };
@@ -298,9 +390,12 @@ pub const Model = struct {
                     const li = i - i / 4;
                     gdn_step.stepKept(r, r.gdn_kept.?, &gins, gouts[0..2], recs[1 - m.rec_slot].at(li * gdn_step.RECORD), recs[m.rec_slot].at(li * gdn_step.RECORD), r.ar, 0, 48);
                 } else if (r.gdn_pipe) |pipe| gdn_step.step(r, pipe, &gins, &gouts, 0, 48) else try r.callAs("q4_gdn@gdn", if (r.gdn_step and rows > 1) 8 else rows, &gins, &gouts);
+                try m.stopAt(.core, t.gout);
                 try m.lane(t.gout, 6144, L.out, "lane_qmm_bytes_grouped@gdn.out", t.branch);
+                try m.stopAt(.branch, t.branch);
             } else {
                 try m.lane(t.mixed, D, L.proj, "lane_qmm_bytes_grouped@att.proj", t.p);
+                try m.stopAt(.proj, t.p);
                 lane_w.touch(r, L.out);
                 try r.call("q4_attn_prep@att", &.{ t.p, t.pos8, L.qn, L.kn, L.iqn, t.eps, t.log2base }, &.{ t.q, t.kout, t.iq });
                 if (r.skip & (1 << 5) == 0) {
@@ -340,60 +435,29 @@ pub const Model = struct {
                     try tr.attnParts(r, &.{ t.q, L.keys, L.vals, t.ids81, t.nk8, t.zero8, t.scale }, &.{ t.po, t.pm });
                 } else try r.attnParts("q4_attn_parts#[24, 256]", r.attn2, &.{ t.q, L.keys, L.vals, t.ids81, t.nk8, t.zero8, t.scale }, &.{ t.po, t.pm });
                 try r.call("q4_attn_merge_gate#[24, 16, 256]", &.{ t.po, t.pm, t.p }, &.{t.aout});
+                try m.stopAt(.core, t.aout);
                 try m.lane(t.aout, 6144, L.out, "lane_qmm_bytes_grouped@att.o", t.branch);
+                try m.stopAt(.branch, t.branch);
             }
             if (!plain) try r.call("q4_hc_norm_plain#[10240]", &.{ t.h[cur], t.inj_a, t.branch }, &.{ t.h[1 - cur], t.ssp });
             cur = 1 - cur;
+            try m.stopAt(.hc_write, t.h[cur]);
             r.touch(L.router);
             try m.hcProject(t.h[cur], L.mhc, "qa_hc_down@mhc", "qa_hc_up@mhc", t.inj_m);
+            try m.stopAt(.mixed2, t.mixed);
             try r.router("q4_router_float@moe", t.mixed, L.router, t.rows, t.lg, rows);
+            try m.stopAt(.router, t.lg);
             if (r.fsr) |stream| try stream.prepare(r, i, t.lg, t.rows, t.pick, t.wts, rows, t.mixed, if (i + 1 < LAYERS) m.layers[i + 1].router else null, @import("fsr_runtime.zig").guarded(L.xw));
             r.tp_layer = true;
-            const by_expert = L.tfq3 == null and gx_mod.windowGroups(r, L.xw, rows);
-            if (L.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows, L.xw) else if (by_expert) r.gx.?.encode(r, t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows) else if (L.xw) |w| try variants.experts(r, "qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, w) else try r.experts("qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown);
+            const by_expert = L.fitq_ex == null and L.tfq3 == null and gx_mod.windowGroups(r, L.xw, rows);
+            if (L.fitq_ex) |fx| try r.fitq.?.experts(r, fx, r.fitq_work.?, t.mixed, t.lg, t.rows, t.pick, t.wts, rows, t.ydown) else if (L.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows, L.xw) else if (by_expert) r.gx.?.encode(r, t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows) else if (L.xw) |w| try variants.experts(r, "qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown, w) else try r.experts("qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, L.ex, t.act, t.pick, t.wts, t.rows, t.ydown);
             if (r.fsr) |stream| try stream.after(r);
             r.tp_layer = false;
             if (r.tp) |tp| if (r.skip & TP_CLASS == 0) tp.exchange(r.enc, t.ydown, t.wts, t.lg, rows);
             if (r.probe) |pb| r.copyKept(t.pick, .{ .b = pb.b, .off = pb.off + i * MAXR * 10 * 4 }, rows * 10, 0, 0, 0, 1, -1);
             if (r.lg_probe) |pb| r.copyKept(t.lg, pb.at(i * MAXR * 513 * 4), rows * 513, 0, 0, 0, 1, 0);
             pending = .grouped;
-        }
-        try m.grouped(t.h[cur], t.h[1 - cur]);
-        cur = 1 - cur;
-        m.last = t.h[cur];
-        try m.hcProject(t.h[cur], m.mix, "qa_hc_down@mix", "qa_hc_up@mix", t.inj_a);
-        if (r.tp) |tp| { // TP: this Mac's half of the vocabulary (the same kernel, half its tiles), then one swap
-            const half = HEAD_TILES / 2;
-            if (!r.fused_xsum) try r.call("lane_qmm_xsum#[2560]", &.{ t.mixed, t.mdims }, &.{t.xs});
-            const hd = try m.head.recorded();
-            try split.laneTiles(r, "lane_qmm_bytes_grouped@head", &.{ t.mixed, t.xs, hd.wq, hd.sbt, t.mdims }, t.logits, &.{.{ half * tp.rank, half }}, 1, null);
-            if (r.skip & TP_CLASS == 0) tp.argmax(r.enc, t.logits, HEAD_TILES * 32, half * 32 * tp.rank, half * 32, t.picks, t.rows, rows);
-            return;
-        }
-        try m.lane(t.mixed, D, m.head, "lane_qmm_bytes_grouped@head", t.logits);
-        r.argmax(.{ .b = t.logits.b }, .{ .b = t.vocab.b }, .{ .b = t.picks.b }, null, rows);
     }
-
-    /// The MTP head on `rows` rows: each row's next token and the streams it follows (target or head output, row by...
-    pub const mtpRun = @import("replay_mtp.zig").mtpRun;
-
-    /// Encode the MTP head at its position on `rows` rows (tokens from `ids`), its draft written to `out`; meta in...
-    pub const mtpEncode = @import("replay_mtp.zig").mtpEncode;
-
-    pub const mtpMeta = @import("replay_mtp.zig").mtpMeta;
-
-    pub const mtpLayer = @import("replay_mtp.zig").mtpLayer;
-
-    /// An MTP head lane: at its widths' runs, as dense rows (r.dense), or the recorded launch.
-    pub const mtpLane = @import("replay_mtp.zig").mtpLane;
-
-    pub const mtpProject = @import("replay_mtp.zig").mtpProject;
-
-    /// Absorb `nexts.len` rows (chunks of up to MAXR) from `streams`; returns the draft after the last row.
-    pub const mtpAbsorb = @import("replay_mtp.zig").mtpAbsorb;
-
-    /// One chained draft after `draft`, from the head's last output row; its cache entry is trimmed next absorb.
-    pub const mtpChain = @import("replay_mtp.zig").mtpChain;
 
     /// Keep the window's first `keep` rows: the DeltaNet state of row keep-1, the n-gram history and conv tail.
     pub fn keepRows(m: *Model, tokens: []const u32, keep: usize) void {
@@ -406,5 +470,36 @@ pub const Model = struct {
         const cin = m.ple.cin.b.contents();
         std.mem.copyForwards(u8, cin[0 .. PLE_TAIL * WIDE * 2], cin[keep * WIDE * 2 .. (keep + PLE_TAIL) * WIDE * 2]);
         for (tokens[0..keep]) |tok| m.ple.hist = .{ m.ple.hist[1], tok };
+    }
+
+    /// The slice check (tf-mac-fitq-slice): layer i alone over a window of `tokens` from the cache position, its
+    pub fn windowSlice(m: *Model, i: usize, tokens: []const u32, in: []const u8, out: []u8) !void {
+        const r = m.r;
+        const t = &m.t;
+        const rows = tokens.len;
+        const want = if (m.stop) |s| rows * s.rowBytes() else rows * WIDE * 2;
+        if (rows == 0 or rows > MAXR or in.len != rows * WIDE * 2 or out.len < want or (m.stop == null and out.len != want)) return error.SliceShape;
+        m.windowMeta(rows);
+        const ids = t.ids8.b.slice(u32, MAXR);
+        for (0..MAXR) |k| ids[k] = if (k < rows) tokens[k] else 0;
+        m.pleIds(tokens);
+        @memcpy(t.h[0].b.contents()[t.h[0].off..][0..in.len], in);
+        const cb = r.queue.commandBuffer();
+        r.begin(cb, if (r.serial) .serial else .concurrent);
+        r.rows = rows;
+        try @import("rotary_cache.zig").prepare(r, t.log2base, t.pos8, rows);
+        var cur: usize = 0;
+        var pending: Pending = .none;
+        m.windowLayer(rows, i, &cur, &pending) catch |err| {
+            if (err != error.SliceStop) return err;
+            try m.finish(cb);
+            @memcpy(out[0..want], m.stopped.b.contents()[m.stopped.off..][0..want]);
+            return;
+        };
+        try m.grouped(t.h[cur], t.h[1 - cur]);
+        cur = 1 - cur;
+        try m.finish(cb);
+        @memcpy(out, t.h[cur].b.contents()[t.h[cur].off..][0..out.len]);
+        m.keepRows(tokens, rows);
     }
 };

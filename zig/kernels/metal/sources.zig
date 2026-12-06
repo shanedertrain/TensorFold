@@ -181,6 +181,8 @@ pub const flashnext_rows_hc = core_stream_rinv ++ @embedFile("decode/fn_rows_hc.
 pub const flashnext_gx = @embedFile("decode/fn_gx.metal");
 /// The opt-in grouped gate/up decoding an expert's weights once for two pairs (gx_mb2.zig).
 pub const flashnext_gx_mb2 = @embedFile("decode/fn_gx_mb2.metal");
+/// Flash Next's DFlash2 drafter (--drafter): the target's taps, its 8-row block and the selector's path.
+pub const flashnext_dflash2 = @embedFile("decode/fn_dflash2.metal");
 
 /// GLM-5.3-Flash's decode kernels from our Python family (tools/zig/gen_glm_kernels.py).
 pub const glm = @import("glm/kernels.zig");
@@ -373,7 +375,7 @@ pub const glm_tfq3 = @import("glm_tfq3/sources.zig");
 pub const inkling2 = @import("inkling2_sources.zig");
 
 /// Inkling 2 Mini's glue and sampling helpers, compiled by its model and kernel contract.
-pub const inkling2_glue = @import("threadgroup_source.zig").normalize(@embedFile("inkling2/glue.metal"));
+pub const inkling2_glue = @import("inkling2/glue_sources.zig").glue;
 pub const inkling2_sample = inkling2.sample;
 /// Inkling 2 Mini's runtime helpers, the exact source compiled by its model and kernel contract.
 pub const inkling2_runtime = inkling2.runtime;
@@ -384,3 +386,8 @@ pub const inkling2_tfq3 = @import("inkling2/tfq3_sources.zig").tfq3;
 pub const glm_dflash_opt = @embedFile("glm_dflash_opt.metal");
 /// Qwen27 flat activation shares the production specialization with its contract.
 pub const q27_mlp_xs = @embedFile("qwen27/mlp_xs.metal");
+
+/// FITQ's kernels (decoders, the 8-bit route, routed experts, the Flash Next seams' glue): fitq/sources.zig.
+pub const fitq = @import("fitq/sources.zig");
+/// The bf16 row projection alone (TF_BF16_MATVECS instantiates its entry points).
+pub const core_bf16_matvec = @embedFile("core/bf16_matvec.metal");

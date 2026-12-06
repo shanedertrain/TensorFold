@@ -6,6 +6,16 @@ pub fn canonModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     return b.createModule(.{ .root_source_file = b.path("zig/src/cluster/canon.zig"), .target = target, .optimize = optimize });
 }
 
+/// Shared FITQ 1.0 TP rank splitter module (zig/src/fitq_split), deduplicated per (cuda, core, mode).
+pub fn fitqSplitModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module) *std.Build.Module {
+    for (split_cache.items) |e| if (e.cuda == cuda and e.core == core and e.optimize == optimize) return e.m;
+    const m = b.createModule(.{ .root_source_file = b.path("zig/src/fitq_split/split.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } });
+    split_cache.append(b.allocator, .{ .cuda = cuda, .core = core, .optimize = optimize, .m = m }) catch @panic("OOM");
+    return m;
+}
+
+var split_cache: std.ArrayListUnmanaged(struct { cuda: *std.Build.Module, core: *std.Build.Module, optimize: std.builtin.OptimizeMode, m: *std.Build.Module }) = .empty;
+
 /// The GLM-5.3-Flash CUDA family over the runtime, the core, the lane core, canon's shares, core/heat.zig, engine_api.
 pub fn glmCuda(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, heat: *std.Build.Module, api: *std.Build.Module) *std.Build.Module {
     return glmCudaShared(b, target, optimize, cuda, core, lanes, heat, api, canonModule(b, target, optimize), @import("tp.zig").verbsModule(b, target, optimize));
@@ -20,7 +30,7 @@ pub fn glmCudaShared(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     m.addImport("mesh", @import("mesh.zig").module(b, target, optimize, canon)); // shares declared over that canon
     m.addImport("lanes", lanes);
     m.addImport("heat", heat);
-    m.addImport("tp", @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)); // over the engine's own cuda module
+    m.addImport("tp", @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)); // over the engine's own cuda mod
     m.addImport("engine_api", api); // TF_GLM_KV_SHARE's prompt_radix store: family()'s, the server's
     // full GLM-5.3's shape, parsed as the Metal family parses it
     const dsa_config = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_dsa/config.zig"), .target = target, .optimize = optimize });
@@ -52,13 +62,20 @@ pub fn lfm2Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 
 /// Flash Next's CUDA family, sharing the maintained runtime and lane core.
 pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, qwen_vision: *std.Build.Module, api: *std.Build.Module) *std.Build.Module {
+    return flashnextModuleShared(b, target, optimize, cuda, core, lanes, qwen_vision, api, @import("tp.zig").verbsModule(b, target, optimize));
+}
+
+pub fn flashnextModuleShared(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, qwen_vision: *std.Build.Module, api: *std.Build.Module, verbs: *std.Build.Module) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_launch.zig"), .target = target, .optimize = optimize, .link_libc = true });
     m.addImport("cuda", cuda);
     m.addImport("core", core);
+    m.addImport("fitq_split", fitqSplitModule(b, target, optimize, cuda, core));
+    m.addImport("tp", @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs));
+    m.addImport("tp_kernel", @import("tp.zig").mailboxModule(b));
     m.addImport("lanes", lanes);
     m.addImport("qwen_vision", qwen_vision);
     m.addImport("living", core.import_table.get("living").?);
-    m.addImport("engine_api", api); // its disk image (cuda_disk.zig) names the rows store's types: family()'s, the server's
+    m.addImport("engine_api", api); // its disk image (cuda_disk.zig) names the rows store's types: family()'s, the serv
     return m;
 }
 
@@ -68,6 +85,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const canon = canonModule(b, target, optimize);
     const verbs = @import("tp.zig").verbsModule(b, target, optimize);
     const glm = glmCudaShared(b, target, optimize, cuda, core, lanes, heat, api, canon, verbs);
+    const dense = @import("cuda_dense.zig").module(b, target, optimize, cuda, core, lanes);
     const mod = b.createModule(.{
         .root_source_file = b.path("zig/src/native/cuda.zig"),
         .target = target,
@@ -83,7 +101,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "lfm2", .module = lfm2Module(b, target, optimize, cuda, core) },
             .{ .name = "core", .module = core },
             .{ .name = "tensorfold", .module = core },
-            .{ .name = "flashnext", .module = flashnextModule(b, target, optimize, cuda, core, lanes, qwen_vision, api) },
+            .{ .name = "flashnext", .module = flashnextModuleShared(b, target, optimize, cuda, core, lanes, qwen_vision, api, verbs) },
             .{ .name = "glm_cuda", .module = glm },
             .{ .name = "mesh", .module = glm.import_table.get("mesh").? }, // the launch resolver's, GLM's one instance
             .{ .name = "qwen3_cuda", .module = qwen3Module(b, target, optimize, cuda, core, lanes, api) },
@@ -96,7 +114,8 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
             .{ .name = "inkling2", .module = @import("inkling2.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "lfm3_cuda", .module = @import("lfm3_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
             .{ .name = "dory", .module = @import("dory.zig").module(b, target, optimize, cuda, core, lanes) },
-            .{ .name = "dots_mocr_cuda", .module = @import("dots_mocr_cuda.zig").module(b, target, optimize, cuda, core, lanes, @import("cuda_dense.zig").module(b, target, optimize, cuda, core, lanes)) },
+            .{ .name = "dots_mocr_cuda", .module = @import("dots_mocr_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
+            .{ .name = "llama_cuda", .module = @import("llama_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
             .{ .name = "muse_spark", .module = @import("muse.zig").moduleOver(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
             .{ .name = "ricursive_cuda", .module = @import("ricursive_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
         },

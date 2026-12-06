@@ -18,7 +18,7 @@ test "canonical checkpoint aliases preserve exact stored namespace and prefer a 
     const parsed = try std.json.parseFromSlice(std.json.Value, a,
         \\{"weight_map":{"model.language_model.layers.0.x.weight":"a","lm_head.weight":"b","mtp.x":"c","language_model.model.direct":"d","model.language_model.direct":"e"}}
     , .{});
-    var store: Store = .{ .gpa = a, .io = std.testing.io, .dir = "", .parsed = parsed };
+    var store: Store = .{ .gpa = a, .io = std.testing.io, .dir = "", .names = .{ .index = parsed } };
     defer store.deinit();
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("model.language_model.layers.0.x.weight", try store.resolveKey("language_model.model.layers.0.x.weight", &buf));
@@ -59,7 +59,7 @@ test "released expert planes keep every shard of a load open without invalidatin
     const again = try store.hold("x");
     try std.testing.expectEqual(address, again.bytes.ptr);
     try std.testing.expectEqual(@as(u8, 17), again.bytes[0]);
-    const wm = &store.parsed.value.object.getPtr("weight_map").?.object;
+    const wm = &store.names.index.value.object.getPtr("weight_map").?.object;
     wm.getPtr("x").?.* = .{ .string = "b" };
     const other = try store.hold("x");
     try std.testing.expectEqual(@as(u8, 29), other.bytes[0]);

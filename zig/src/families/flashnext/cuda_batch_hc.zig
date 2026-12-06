@@ -17,10 +17,12 @@ pub fn on() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_FUSE", true) catch true;
 }
 
-/// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
+/// Whether hc_w's read-out takes its normed rows from the writeback (native down from 64 rows unless promptFused,
 pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
-        streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
+    const feed = @import("cuda_glue_feed.zig");
+    const fitq_rows = n >= feed.rows_from and feed.rowsOn();
+    const down = (hc_w.down.native != null and n >= 64 and !promptFused(pass, hc_w, n)) or (hc_w.down.fitq != null and fitq_rows);
+    return down and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 
 /// Whether a prompt pass's rows take tiles.readoutFused: the setting, tiles.fused_rows or more, its BF16 shapes.
@@ -28,29 +30,114 @@ pub fn promptFused(pass: anytype, hc_w: wt.HcW, n: usize) bool {
     return pass.k.forms.readout_fused and pass.hooks.prompt and n >= tiles.fused_rows and tiles.nativeFused(hc_w);
 }
 
-/// The pass's pending writeback with hc_w's normalize in the same launch: the normed rows readoutNative reads.
+/// The pending writeback with hc_w's normalize in one launch: the normed rows readoutNative reads, plus downFeed's.
 pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const s = pass.s;
     const dummy = s.dummy;
-    const h = s.h + r0 * wide * 2;
-    const pss = s.pss + r0 * pss_n * 4;
     const inj = s.inj + r0 * streams * 2;
-    const norm = s.norm + r0 * wide * 2;
     const rs = pass.rows * dims;
-    const scale = hc_w.scale.ptr;
-    if (pass.pending == null) return pass.tri.hcWritebackNorm(h, h, pss, dummy, dummy, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 0, 1, 1, 1);
+    if (pass.pending == null) return wbn(pass, hc_w, r0, n, dummy, dummy, dummy, dummy, rs, 0, 1);
     pass.pending = null;
     if (pass.pending_f32) {
         pass.pending_f32 = false;
-        return pass.tri.hcWritebackNorm(h, h, pss, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, scale, norm, eps, rs, n, dims, streams, 4, 1, 1, 1);
+        return wbn(pass, hc_w, r0, n, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, rs, 4, 1);
     }
-    const y = s.y + r0 * s.slots * dims * 4;
-    const wts = s.wts + r0 * s.slots * 4;
-    try pass.tri.hcWritebackNorm(h, h, pss, dummy, inj, y, wts, scale, norm, eps, rs, n, dims, streams, 2, s.slots - 1, s.slots, 1);
+    try wbn(pass, hc_w, r0, n, dummy, inj, s.y + r0 * s.slots * dims * 4, s.wts + r0 * s.slots * 4, rs, 2, 1);
 }
 
-/// A native read-out over rows [r0, r0 + n) whose normed rows are in: down, act and gates, up, the mix.
+/// The writeback of a layer's mixer branch (`world` fp32 K slices `stride` apart) with the MLP read-out's normalize.
+pub fn writebackNormSlices(pass: anytype, hc_w: wt.HcW, n: usize, stride: usize, world: usize) !void {
+    const s = pass.s;
+    return wbn(pass, hc_w, 0, n, s.part, s.inj, s.dummy, s.dummy, stride, 4, world);
+}
+
+/// The writeback of a layer's direct BF16 mixer branch (`branch` [n, dims] bf16) with the MLP read-out's normalize.
+pub fn writebackNormBf16(pass: anytype, hc_w: wt.HcW, n: usize, branch: u64) !void {
+    const s = pass.s;
+    return wbn(pass, hc_w, 0, n, branch, s.inj, s.dummy, s.dummy, 0, 5, 1);
+}
+
+/// hcWritebackNorm over rows [r0, r0 + n) in `mode`, carrying the FITQ down's producer when downFeed gives it.
+fn wbn(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, mode: usize, world: usize) !void {
+    const s = pass.s;
+    const h = s.h + r0 * wide * 2;
+    const pss = s.pss + r0 * pss_n * 4;
+    const norm = s.norm + r0 * wide * 2;
+    const feed = if (r0 == 0) @import("cuda_fitq_pass.zig").downFeed(pass, hc_w) else null;
+    if (feed) |f| return pass.tri.own.?.hcWritebackNormFeed(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, dims, streams, mode, s.slots - 1, s.slots, world, f);
+    try pass.tri.hcWritebackNorm(h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, dims, streams, mode, s.slots - 1, s.slots, world);
+}
+
+/// On by default: native down K slices go to fn_hc_reduce_act in reduce_kernel's order; TF_FLASHNEXT_HC_SLICES=0 not.
+pub fn slicesOn() bool {
+    // the startup check refused every malformed value already, so a plain default stands here
+    return true;
+}
+
+/// On by default: decode rows 1..16 of exact BF16 hyper-connection read-outs take the zero-spin fast kernels
+pub fn bf16FastOn() bool {
+    // the startup check refused every malformed value already, so a plain default stands here
+    return true;
+}
+
+/// Whether `hc_w` at decode rows [r0, r0 + n) can take the zero-spin fast BF16 read-out kernels.
+pub fn bf16FastEligible(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, keep: parts.HcKeep) bool {
+    if (!bf16FastOn() or r0 != 0 or n == 0 or n > 16) return false;
+    if (!std.meta.eql(keep, parts.HcKeep{})) return false;
+    if (dims != 2560 or streams != 4 or low != 320) return false;
+    const g = pass.tri.own orelse return false;
+    if (!g.bf16_hc_fast) return false;
+    if (pass.s.hc_bf16_cnt == 0 or 8 * n * hc_w.n_down * 4 > pass.s.hc_part_bytes) return false;
+    const dn = hc_w.down.native orelse return false;
+    const up = hc_w.up.native orelse return false;
+    if (dn.mode != .bf16 or up.mode != .bf16 or dn.scale != 1.0 or up.scale != 1.0) return false;
+    if (dn.k != wide or dn.n != hc_w.n_down or up.k != low or up.n != wide) return false;
+    const want_ndn = if (hc_w.has_inj == 1) low + streams else low;
+    if (hc_w.n_down != want_ndn) return false;
+    return @import("cuda").qmmf.slices(dn) == 8 and @import("cuda").qmmf.slices(up) == 1;
+}
+
+/// Fused writeback + RMSNorm for bf16FastEligible read-outs (wb_mode: 1 bf16, 2 fp32 slices, 3 pss-only, 4 MoE s.slots)
+pub fn writebackNormBf16Fast(pass: anytype, hc_w: wt.HcW, n: usize, br: u64, inj: u64, y: u64, wts: u64, rs: usize, wb_mode: usize, world: usize) !void {
+    const s = pass.s;
+    const g = pass.tri.own.?;
+    try g.hcBf16Wbn(pass.stream, s.h, s.h, s.pss, br, inj, y, wts, hc_w.scale.ptr, s.norm, rs, eps, n, wb_mode, s.slots - 1, s.slots, world);
+}
+
+/// Fast zero-spin BF16 read-out over rows [0, n) whose normed rows are already in s.norm (same bits as readoutNative).
+pub fn readoutBf16Fast(pass: anytype, hc_w: wt.HcW, n: usize) !void {
+    const s = pass.s;
+    const g = pass.tri.own.?;
+    const dn = hc_w.down.native.?;
+    const up = hc_w.up.native.?;
+    const inj_ptr = if (hc_w.has_inj == 1) s.inj else s.act;
+    if (n <= 2) {
+        try g.hcBf16Dn8Act(pass.stream, s.norm, dn.codes, s.act, s.xs_act, inj_ptr, s.hc_part, s.hc_bf16_cnt, n, hc_w.has_inj);
+    } else {
+        if (n <= 8) {
+            try g.hcBf16Dn8(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj);
+        } else {
+            try g.hcBf16Dn16(pass.stream, s.norm, dn.codes, s.hc_part, n, hc_w.has_inj);
+        }
+        try g.hcReduceAct(pass.stream, s.hc_part, s.act, s.xs_act, inj_ptr, 8, n, streams, low, hc_w.n_down, hc_w.has_inj);
+    }
+    if (n <= 4) {
+        try g.hcBf16Up32Mix(pass.stream, s.act, up.codes, s.norm, s.hc_up, s.mixed, s.xsm, s.hc_bf16_cnt, n);
+    } else {
+        if (n <= 8) {
+            try g.hcBf16Up32(pass.stream, s.act, up.codes, s.hc_up, n);
+        } else {
+            try pass.k.nativeMatmul(pass.stream, s.act, low, n, up, s.hc_up, s.native_part, .bf16);
+        }
+        try g.hcDenseMix(pass.stream, s.hc_up, s.norm, s.mixed, s.xsm, n, dims, streams);
+    }
+}
+
+/// A read-out over rows [r0, r0 + n) whose normed rows are in: a FITQ down's via cuda_fitq_pass, a native one's here.
 pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+    const fitq = @import("cuda_fitq_pass.zig");
+    if (hc_w.down.fitq != null) return fitq.readoutFed(pass, hc_w, r0, n, r0 == 0 and fitq.downFeed(pass, hc_w) != null);
+    if (bf16FastEligible(pass, hc_w, r0, n, parts.HcKeep{})) return readoutBf16Fast(pass, hc_w, n);
     const s = pass.s;
     const inj = s.inj + r0 * streams * 2;
     const norm = s.norm + r0 * wide * 2;
@@ -59,9 +146,12 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const down = hc_w.down.native orelse return error.UnexpectedTensor;
     const up = hc_w.up.native orelse return error.UnexpectedTensor;
     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
-    try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
+    const sk: usize = if (slicesOn() and pass.tri.reduceActOwned()) try pass.k.nativeSlices(pass.stream, norm, wide, n, down, s.hc_part, s.native_part) else blk: {
+        try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
+        break :blk 1;
+    };
     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
-    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+    try pass.tri.hcReduceAct(if (sk > 1) s.native_part else s.hc_part, act, xs_act, inj_ptr, sk, n, streams, low, hc_w.n_down, hc_w.has_inj);
     try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
     try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
 }

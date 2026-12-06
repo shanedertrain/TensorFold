@@ -1,9 +1,45 @@
-//! Control carries bounded image spans. NCCL broadcasts encoded BF16 rows from the only tower, on rank zero.
+//! Control carries bounded image spans. NCCL or the rank link broadcasts encoded BF16 rows from rank zero's tower.
 const std = @import("std");
+const cuda = @import("cuda");
 const prompt = @import("cuda_prompt.zig");
 const wire = @import("cuda_rank_wire.zig");
 const Session = @import("cuda_rank_engine.zig").Session;
 const shared = @import("qwen_vision");
+
+/// Chunk size for no-NCCL image feature transfers over the rank control link (unbounded total size, bounded host RAM).
+pub const link_chunk_bytes: usize = 1 << 20;
+
+fn sendOverLink(s: *Session, features: cuda.DeviceBuffer) !void {
+    const total = features.len;
+    if (total == 0) return;
+    try s.engine.stream.synchronize();
+    const chunk_cap = @min(total, link_chunk_bytes);
+    const buf = try s.gpa.alloc(u8, chunk_cap);
+    defer s.gpa.free(buf);
+    var off: usize = 0;
+    while (off < total) {
+        const n = @min(chunk_cap, total - off);
+        try features.download(off, buf[0..n]);
+        try s.link.send(buf[0..n], wire.deadline(30_000));
+        off += n;
+    }
+}
+
+fn receiveOverLink(s: *Session, features: cuda.DeviceBuffer) !void {
+    const total = features.len;
+    if (total == 0) return;
+    const chunk_cap = @min(total, link_chunk_bytes);
+    const buf = try s.gpa.alloc(u8, chunk_cap);
+    defer s.gpa.free(buf);
+    var off: usize = 0;
+    while (off < total) {
+        const n = @min(chunk_cap, total - off);
+        try s.link.receive(buf[0..n], wire.deadline(30_000));
+        try shared.completion.upload(features, off, buf[0..n]);
+        off += n;
+    }
+}
+
 pub fn send(s: *Session, q: *prompt.Seq) !void {
     const m = &(q.media orelse return error.BadImageCount);
     var raw: [64 * 12]u8 = undefined;
@@ -18,8 +54,12 @@ pub fn send(s: *Session, q: *prompt.Seq) !void {
     // after the poison: a broadcast that may be enqueued drains before the caller can free the features
     errdefer shared.completion.drain(s.engine.driver, s.engine.stream.*);
     errdefer s.poison();
-    try s.collective.broadcast(s.engine.stream.*, m.image.features.ptr, m.image.features.len);
-    try s.collective.finish(s.engine.stream.*);
+    if (s.collective) |*c| {
+        try c.broadcast(s.engine.stream.*, m.image.features.ptr, m.image.features.len);
+        try c.finish(s.engine.stream.*);
+    } else {
+        try sendOverLink(s, m.image.features);
+    }
     try s.ack(h);
 }
 pub fn receive(s: *Session, q: *prompt.Seq, h: wire.Header, payload: []const u8) !void {
@@ -31,8 +71,12 @@ pub fn receive(s: *Session, q: *prompt.Seq, h: wire.Header, payload: []const u8)
     const m = &q.media.?;
     // q keeps the features; a failed transfer drains the stream before any teardown can free them
     errdefer shared.completion.drain(s.engine.driver, s.engine.stream.*);
-    try s.collective.broadcast(s.engine.stream.*, m.image.features.ptr, m.image.features.len);
-    try s.collective.finish(s.engine.stream.*);
+    if (s.collective) |*c| {
+        try c.broadcast(s.engine.stream.*, m.image.features.ptr, m.image.features.len);
+        try c.finish(s.engine.stream.*);
+    } else {
+        try receiveOverLink(s, m.image.features);
+    }
 }
 pub fn decode(payload: []const u8, out: []shared.media.Run) !usize {
     if (payload.len == 0 or payload.len % 12 != 0 or payload.len / 12 > out.len or payload.len / 12 > 64)

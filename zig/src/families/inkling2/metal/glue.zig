@@ -38,6 +38,19 @@ pub const Pipelines = struct {
     expert_pick: mtl.Pipeline,
     expert_combine: mtl.Pipeline,
     argmax: mtl.Pipeline,
+    fitq_embed_norm: mtl.Pipeline,
+    fitq_swiglu: mtl.Pipeline,
+    fitq_softcap30: mtl.Pipeline,
+    ar_rows: mtl.Pipeline,
+    commit_histories: mtl.Pipeline,
+    fitq_loop_down: mtl.Pipeline,
+    fitq_loop_apply: mtl.Pipeline,
+    fitq_route_scores: mtl.Pipeline,
+    fitq_conv_static: mtl.Pipeline,
+    fitq_conv_dyn_proj: mtl.Pipeline,
+    fitq_conv_dyn_apply: mtl.Pipeline,
+    fitq_split3: mtl.Pipeline,
+    fitq_split2: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.glue);
@@ -45,7 +58,7 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        var pipes: [26]mtl.Pipeline = undefined;
+        var pipes: [39]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (pipes[0..made]) |pipe| pipe.deinit();
         for ([_][]const u8{
@@ -75,7 +88,20 @@ pub const Pipelines = struct {
             "tf_inkling2_attn_partial_ar_norm",
             "tf_inkling2_mlp_partial_ar_norm",
             "tf_ink2_argmax",
-        }, [_]usize{ 256, 256, 256, 256, 256, 256, 32, 256, 32, 256, 256, 32, 32, 32, 32, 32, 32, 128, 128, 128, 256, 256, 256, 256, 256, 1024 }, &pipes) |name, req_threads, *pipe| {
+            "tf_inkling2_fitq_embed_norm",
+            "tf_inkling2_fitq_swiglu",
+            "tf_inkling2_fitq_softcap30",
+            "tf_inkling2_ar_rows",
+            "tf_inkling2_commit_histories",
+            "tf_inkling2_fitq_loop_down",
+            "tf_inkling2_fitq_loop_apply",
+            "tf_inkling2_fitq_route_scores",
+            "tf_inkling2_fitq_conv_static",
+            "tf_inkling2_fitq_conv_dyn_proj",
+            "tf_inkling2_fitq_conv_dyn_apply",
+            "tf_inkling2_fitq_split3",
+            "tf_inkling2_fitq_split2",
+        }, [_]usize{ 256, 256, 256, 256, 256, 256, 32, 256, 32, 256, 256, 32, 32, 32, 32, 32, 32, 128, 128, 128, 256, 256, 256, 256, 256, 1024, 256, 32, 32, 256, 256, 256, 256, 256, 256, 128, 256, 256, 256 }, &pipes) |name, req_threads, *pipe| {
             pipe.* = try mtl.Pipeline.init(device, lib, name, false);
             made += 1;
             if (pipe.maxThreads() < req_threads) return error.GlueThreads;
@@ -107,6 +133,19 @@ pub const Pipelines = struct {
             .attn_partial_ar_norm = pipes[23],
             .mlp_partial_ar_norm = pipes[24],
             .argmax = pipes[25],
+            .fitq_embed_norm = pipes[26],
+            .fitq_swiglu = pipes[27],
+            .fitq_softcap30 = pipes[28],
+            .ar_rows = pipes[29],
+            .commit_histories = pipes[30],
+            .fitq_loop_down = pipes[31],
+            .fitq_loop_apply = pipes[32],
+            .fitq_route_scores = pipes[33],
+            .fitq_conv_static = pipes[34],
+            .fitq_conv_dyn_proj = pipes[35],
+            .fitq_conv_dyn_apply = pipes[36],
+            .fitq_split3 = pipes[37],
+            .fitq_split2 = pipes[38],
         };
     }
     pub fn deinit(p: *Pipelines) void {
@@ -373,4 +412,143 @@ pub fn argmax(p: *const Pipelines, e: mtl.ComputeEncoder, logits_: Ref, out: Ref
     inline for (.{ logits_, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
     e.setValue(ArgmaxArgs{ .vocab = vocab }, 2);
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
+}
+
+pub fn fitqEmbedNorm(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, u8_buf: Ref, scale: Ref, weight: Ref, out: Ref, rows: u32) void {
+    std.debug.assert(rows > 0);
+    e.setPipeline(p.fitq_embed_norm);
+    inline for (.{ ids, u8_buf, scale, weight, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(EmbedArgs{ .rows = rows }, 5);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn fitqSwiglu(p: *const Pipelines, e: mtl.ComputeEncoder, gu: Ref, out: Ref, rows: u32, width: u32) void {
+    std.debug.assert(rows > 0 and width > 0);
+    e.setPipeline(p.fitq_swiglu);
+    inline for (.{ gu, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(ActArgs{ .rows = rows, .width = width }, 2);
+    e.dispatchThreads(mtl.Size.of(width, rows, 1), unit);
+}
+
+const CapArgs = extern struct { rows: u32, cols: u32, stride: u32 };
+pub fn fitqSoftcap30(p: *const Pipelines, e: mtl.ComputeEncoder, in: Ref, out: Ref, rows: u32, cols: u32, stride: u32) void {
+    std.debug.assert(rows > 0 and cols > 0);
+    e.setPipeline(p.fitq_softcap30);
+    inline for (.{ in, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(CapArgs{ .rows = rows, .cols = cols, .stride = stride }, 2);
+    e.dispatchThreads(mtl.Size.of(cols, rows, 1), unit);
+}
+
+const ARRowsArgs = extern struct { sources: u32, queries: u32, rows: u32 };
+/// Batched AR across all `rows` in one dispatch: bit-identical per (query, row) to `ar`.
+pub fn arRows(p: *const Pipelines, e: mtl.ComputeEncoder, blocks: Ref, partial: Ref, queries: Ref, out: Ref, sources_: u32, queries_: u32, rows: u32) void {
+    std.debug.assert(sources_ > 0 and sources_ <= 5 and queries_ > 0 and queries_ <= 3 and rows > 0);
+    e.setPipeline(p.ar_rows);
+    inline for (.{ blocks, partial, queries, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(ARRowsArgs{ .sources = sources_, .queries = queries_, .rows = rows }, 4);
+    e.dispatchGroups(mtl.Size.of(queries_, rows, 1), mtl.Size.of(256, 1, 1));
+}
+
+const CommitArgs = extern struct { rows: u32, tap_rows: u32 };
+/// Copy all 48 visit slots x 4 conv histories from staged taps to conv in one dispatch.
+pub fn commitHistories(p: *const Pipelines, e: mtl.ComputeEncoder, taps: Ref, conv: Ref, rows: u32, tap_rows: u32) void {
+    const count: usize = 48 * 3 * (1024 + 1024 + 2304 + 2304);
+    e.setPipeline(p.commit_histories);
+    inline for (.{ taps, conv }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(CommitArgs{ .rows = rows, .tap_rows = tap_rows }, 2);
+    e.dispatchThreads(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+const FitqLoopArgs = extern struct { rows: u32, m_stride: u32 };
+/// Coalesced multi-TG loop down + apply for FITQ forward (64 TGs down, 9 TGs apply).
+pub fn fitqLoopGates(p: *const Pipelines, norm_pipe: mtl.Pipeline, e: mtl.ComputeEncoder, h: Ref, m: Ref, m_stride: u32, down: Ref, forget: Ref, gain: Ref, out: Ref, normalized: Ref, zeta: Ref, rows: u32) void {
+    const args = FitqLoopArgs{ .rows = rows, .m_stride = m_stride };
+    e.setPipeline(norm_pipe);
+    inline for (.{ h, m, normalized }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 3);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    e.setPipeline(p.fitq_loop_down);
+    inline for (.{ normalized, down, zeta }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 3);
+    e.dispatchGroups(mtl.Size.of(64, rows, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    e.setPipeline(p.fitq_loop_apply);
+    inline for (.{ h, m, zeta, forget, gain, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 6);
+    e.dispatchGroups(mtl.Size.of(9, rows, 1), mtl.Size.of(256, 1, 1));
+}
+
+/// Three independent attention loop gates (q, k, v) launched concurrently across 3 barriers instead of 9.
+pub fn fitqLoopGates3(p: *const Pipelines, norm_pipe: mtl.Pipeline, e: mtl.ComputeEncoder, hs: [3]Ref, ms: [3]Ref, m_stride: u32, downs: [3]Ref, forgets: [3]Ref, gains: [3]Ref, outs: [3]Ref, norms: [3]Ref, zetas: [3]Ref, rows: u32) void {
+    const args = FitqLoopArgs{ .rows = rows, .m_stride = m_stride };
+    e.setPipeline(norm_pipe);
+    for (0..3) |j| {
+        inline for (.{ hs[j], ms[j], norms[j] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+        e.setValue(args, 3);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+    e.barrier();
+    e.setPipeline(p.fitq_loop_down);
+    for (0..3) |j| {
+        inline for (.{ norms[j], downs[j], zetas[j] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+        e.setValue(args, 3);
+        e.dispatchGroups(mtl.Size.of(64, rows, 1), mtl.Size.of(256, 1, 1));
+    }
+    e.barrier();
+    e.setPipeline(p.fitq_loop_apply);
+    for (0..3) |j| {
+        inline for (.{ hs[j], ms[j], zetas[j], forgets[j], gains[j], outs[j] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+        e.setValue(args, 6);
+        e.dispatchGroups(mtl.Size.of(9, rows, 1), mtl.Size.of(256, 1, 1));
+    }
+}
+
+/// Coalesced multi-TG router (16 TGs x 8 SGs = 1 SG per expert) + route_select.
+pub fn fitqRouter(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, weight: Ref, bias: Ref, scores: Ref, ids: Ref, weights: Ref, rows: u32) void {
+    e.setPipeline(p.fitq_route_scores);
+    inline for (.{ x, weight, scores }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(RouteArgs{ .rows = rows }, 3);
+    e.dispatchGroups(mtl.Size.of(16, rows, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    e.setPipeline(p.route_select);
+    inline for (.{ scores, bias, ids, weights }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(RouteArgs{ .rows = rows }, 4);
+    e.dispatchGroups(mtl.Size.of((rows + 31) / 32, 1, 1), unit);
+}
+
+/// Zero-copy static conv: reads history + raw directly and updates history in place.
+pub fn fitqConvStatic(p: *const Pipelines, e: mtl.ComputeEncoder, hist: Ref, raw: Ref, weight: Ref, out: Ref, rows: u32, channels: u32) void {
+    e.setPipeline(p.fitq_conv_static);
+    inline for (.{ hist, raw, weight, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(ConvArgs{ .rows = rows, .channels = channels }, 4);
+    e.dispatchThreads(mtl.Size.of(channels, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+/// Zero-copy coalesced dynamic conv: 32-TG projection + in-place shift-register history update.
+pub fn fitqConvDynamic(p: *const Pipelines, e: mtl.ComputeEncoder, hist: Ref, raw: Ref, input: Ref, static_w: Ref, projection: Ref, projected: Ref, out: Ref, rows: u32, channels: u32) void {
+    e.setPipeline(p.fitq_conv_dyn_proj);
+    inline for (.{ input, projection, projected }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(RouteArgs{ .rows = rows }, 3);
+    e.dispatchGroups(mtl.Size.of(32, rows, 1), mtl.Size.of(128, 1, 1));
+    e.barrier();
+    e.setPipeline(p.fitq_conv_dyn_apply);
+    inline for (.{ hist, raw, static_w, projected, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(ConvArgs{ .rows = rows, .channels = channels }, 5);
+    e.dispatchThreads(mtl.Size.of(channels, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+const SplitArgs = extern struct { rows: u32, n0: u32, n1: u32, n2: u32 };
+pub fn fitqSplit3(p: *const Pipelines, e: mtl.ComputeEncoder, src: Ref, d0: Ref, d1: Ref, d2: Ref, rows: u32, n0: u32, n1: u32, n2: u32) void {
+    e.setPipeline(p.fitq_split3);
+    inline for (.{ src, d0, d1, d2 }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(SplitArgs{ .rows = rows, .n0 = n0, .n1 = n1, .n2 = n2 }, 4);
+    e.dispatchThreads(mtl.Size.of(n0 + n1 + n2, rows, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn fitqSplit2(p: *const Pipelines, e: mtl.ComputeEncoder, src: Ref, d0: Ref, d1: Ref, rows: u32, n0: u32, n1: u32) void {
+    e.setPipeline(p.fitq_split2);
+    inline for (.{ src, d0, d1 }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(SplitArgs{ .rows = rows, .n0 = n0, .n1 = n1, .n2 = 0 }, 3);
+    e.dispatchThreads(mtl.Size.of(n0 + n1, rows, 1), mtl.Size.of(256, 1, 1));
 }

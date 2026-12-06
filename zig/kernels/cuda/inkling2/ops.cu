@@ -251,59 +251,130 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
 // out[row, j] = x[row, :] . W[j, :] in fp32 (bf16 inputs), a warp an output; act 1 takes the sigmoid; bf16 or fp32 out.
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
                                                                 void* __restrict__ out, int J, int C, int out_bf16, int act) {
-    const int lane = threadIdx.x & 31, j = blockIdx.y * 8 + (threadIdx.x >> 5);
-    if (j >= J) return;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, j = blockIdx.y * 8 + warp;
     const size_t row = blockIdx.x;
     const uint16_t* xr = x + row * C;
     const uint16_t* wr = W + static_cast<size_t>(j) * C;
     float s = 0.0f;
-    for (int c = lane; c < C; c += 32) s += bf(xr[c]) * bf(wr[c]);
+    if ((C & 255) == 0 && (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(W)) & 15) == 0)) {
+        __shared__ __align__(16) uint16_t xs[256];
+        __shared__ __align__(16) uint16_t ws[8][264];
+        for (int c0 = 0; c0 < C; c0 += 256) {
+            if (warp == 0) *reinterpret_cast<uint4*>(&xs[lane * 8]) = *reinterpret_cast<const uint4*>(xr + c0 + lane * 8);
+            if (j < J) *reinterpret_cast<uint4*>(&ws[warp][lane * 8]) = *reinterpret_cast<const uint4*>(wr + c0 + lane * 8);
+            __syncthreads();
+            if (j < J) {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) s += bf(xs[m * 32 + lane]) * bf(ws[warp][m * 32 + lane]);
+            }
+            __syncthreads();
+        }
+    } else {
+        if (j >= J) return;
+        for (int c = lane; c < C; c += 32) s += bf(xr[c]) * bf(wr[c]);
+    }
+    if (j >= J) return;
     s = warpSum(s);
     if (lane != 0) return;
     if (act == 1) s = 1.0f / (1.0f + expf(-s));
-    if (out_bf16)
-        static_cast<uint16_t*>(out)[row * J + j] = tobf(s);
-    else
-        static_cast<float*>(out)[row * J + j] = s;
+    if (out_bf16) static_cast<uint16_t*>(out)[row * J + j] = tobf(s);
+    else static_cast<float*>(out)[row * J + j] = s;
+}
+
+// Single-warp fast top-K for E <= 256, K <= 32 (zero __syncthreads(), zero local spills, bit-exact with tf_ink2_topk).
+extern "C" __global__ void __launch_bounds__(32) tf_ink2_topk_warp(const float* __restrict__ scores, const float* __restrict__ bias,
+                                                                   int* __restrict__ pick, float* __restrict__ wts, int E, int K, float scale) {
+    const size_t row = blockIdx.x;
+    const int lane = threadIdx.x;
+    __shared__ float chosen[32];
+    __shared__ int chosen_id[32];
+    if (E == 128 && K == 8) {
+        float sel[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = lane + (i << 5);
+            sel[i] = scores[row * 128 + e] + bias[e];
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float v = sel[0]; int id = lane;
+            if (sel[1] > v) { v = sel[1]; id = lane + 32; }
+            if (sel[2] > v) { v = sel[2]; id = lane + 64; }
+            if (sel[3] > v) { v = sel[3]; id = lane + 96; }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+            }
+            const int got = __shfl_sync(0xffffffffu, id, 0);
+            if (lane == 0) { chosen_id[k] = got; chosen[k] = scores[row * 128 + got]; }
+            if ((got & 31) == lane) sel[got >> 5] = -INFINITY;
+        }
+        __syncwarp();
+        if (lane < 8) {
+            float t = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) t += chosen[k];
+            pick[row * 8 + lane] = chosen_id[lane];
+            wts[row * 8 + lane] = chosen[lane] / (t + 1e-20f) * scale;
+        }
+        return;
+    }
+    const int per = (E + 31) >> 5;
+    float sel[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = lane + (i << 5);
+        sel[i] = (i < per && e < E) ? scores[row * E + e] + bias[e] : -INFINITY;
+    }
+    for (int k = 0; k < K; ++k) {
+        float v = -INFINITY; int id = 0x7fffffff;
+        for (int i = 0; i < per; ++i) {
+            const int e = lane + (i << 5);
+            if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o); const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        const int got = __shfl_sync(0xffffffffu, id, 0);
+        if (lane == 0) { chosen_id[k] = got; chosen[k] = scores[row * E + got]; }
+        if ((got & 31) == lane) sel[got >> 5] = -INFINITY;
+    }
+    if (lane == 0) {
+        float t = 0.0f;
+        for (int k = 0; k < K; ++k) t += chosen[k];
+        for (int k = 0; k < K; ++k) { pick[row * K + k] = chosen_id[k]; wts[row * K + k] = chosen[k] / (t + 1e-20f) * scale; }
+    }
 }
 
 // Router picks per row: top-K of score + bias (ties to the lower id), weights score / sum(scores) * scale (fp32).
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk(const float* __restrict__ scores, const float* __restrict__ bias,
                                                               int* __restrict__ pick, float* __restrict__ wts, int E, int K,
                                                               float scale) {
-    __shared__ float bv[16];
-    __shared__ int bi[16];
-    __shared__ float chosen[32];
-    __shared__ int chosen_id[32];
+    __shared__ float bv[16]; __shared__ int bi[16]; __shared__ float chosen[32]; __shared__ int chosen_id[32];
     const size_t row = blockIdx.x;
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5, per = (E + blockDim.x - 1) / blockDim.x;
     float sel[8];
-    const int per = (E + blockDim.x - 1) / blockDim.x;
-    for (int i = 0; i < per && i < 8; ++i) {
-        const int e = threadIdx.x + i * blockDim.x;
-        sel[i] = e < E ? scores[row * E + e] + bias[e] : -INFINITY;
-    }
+    for (int i = 0; i < per && i < 8; ++i) { const int e = threadIdx.x + i * blockDim.x; sel[i] = e < E ? scores[row * E + e] + bias[e] : -INFINITY; }
     for (int k = 0; k < K; ++k) {
-        float v = -INFINITY;
-        int id = 0x7fffffff;
+        float v = -INFINITY; int id = 0x7fffffff;
         for (int i = 0; i < per && i < 8; ++i) {
             const int e = threadIdx.x + i * blockDim.x;
             if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
         }
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o); const int oi = __shfl_xor_sync(0xffffffffu, id, o);
             if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
         }
         if (lane == 0) { bv[w] = v; bi[w] = id; }
         __syncthreads();
         if (threadIdx.x == 0) {
-            float m = bv[0];
-            int mi = bi[0];
-            for (int i = 1; i < nw; ++i)
-                if (bv[i] > m || (bv[i] == m && bi[i] < mi)) { m = bv[i]; mi = bi[i]; }
-            chosen_id[k] = mi;
-            chosen[k] = scores[row * E + mi];
+            float m = bv[0]; int mi = bi[0];
+            for (int i = 1; i < nw; ++i) if (bv[i] > m || (bv[i] == m && bi[i] < mi)) { m = bv[i]; mi = bi[i]; }
+            chosen_id[k] = mi; chosen[k] = scores[row * E + mi];
         }
         __syncthreads();
         const int got = chosen_id[k];
@@ -313,13 +384,46 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk(const float* __re
     if (threadIdx.x == 0) {
         float t = 0.0f;
         for (int k = 0; k < K; ++k) t += chosen[k];
-        for (int k = 0; k < K; ++k) {
-            pick[row * K + k] = chosen_id[k];
-            wts[row * K + k] = chosen[k] / (t + 1e-20f) * scale;
-        }
+        for (int k = 0; k < K; ++k) { pick[row * K + k] = chosen_id[k]; wts[row * K + k] = chosen[k] / (t + 1e-20f) * scale; }
     }
 }
 
+// The shared gate/up epilogue with Inkling's softcapped SwiGLU: gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap).
+struct GateUpArgs {
+    const float* z;      // [(mat * sk + split) * P + p] * N + col
+    const int* pick;     // int32 [P]
+    const half* svh_g;   // fp16 [E, N]
+    const half* svh_u;   // fp16 [E, N]
+    const half* suh_d;   // fp16 [E, N]
+    half* xd;            // fp16 [P, N]
+    int p, n, sk, experts;
+    float gate_cap, up_cap;
+};
+
+extern "C" __global__ void tf_ink2_gateup(const GateUpArgs a) {
+    using namespace tf_exl3;
+    const int p = blockIdx.x, blk = blockIdx.y, e = a.pick[p];
+    if (e < 0 || e >= a.experts) return;
+    const int lane = threadIdx.x, n = blk * 128 + 4 * lane;
+    float gv[4], uv[4], v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sg = 0.f, su = 0.f;
+        for (int s = 0; s < a.sk; ++s) { sg += a.z[((size_t)(0 * a.sk + s) * a.p + p) * a.n + n + j]; su += a.z[((size_t)(1 * a.sk + s) * a.p + p) * a.n + n + j]; }
+        gv[j] = sg; uv[j] = su;
+    }
+    fwht128(gv, lane); fwht128(uv, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float g = gv[j] * HAD_SCALE * __half2float(a.svh_g[(size_t)e * a.n + n + j]);
+        const float u = uv[j] * HAD_SCALE * __half2float(a.svh_u[(size_t)e * a.n + n + j]);
+        v[j] = a.gate_cap * tanhf(g / a.gate_cap) * (1.f / (1.f + expf(-g))) * a.up_cap * tanhf(u / a.up_cap) * __half2float(a.suh_d[(size_t)e * a.n + n + j]);
+    }
+    fwht128(v, lane);
+    half* o = a.xd + (size_t)p * a.n + n;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+}
 // Short causal conv over a stream's rows (4 taps, last 3 inputs in `state`): static [C][4] or dynamic [4][C] + dyn.
 struct ConvArgs {
     const void* x;          // [rows, C]: fp32 (`parts` rank partials, part_stride apart, added in rank order) or bf16
@@ -419,118 +523,47 @@ __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { retur
 }  // namespace ink2o
 
 // Each row's greedy pick over its first n fp32 columns: the largest value, the lowest id among equals, plus base.
-extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1(const float* __restrict__ x, long long stride, int n,
-                                                                int base, float* __restrict__ val, int* __restrict__ id) {
+extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1(const float* __restrict__ x, long long stride, int n, int base, float* __restrict__ val, int* __restrict__ id) {
     using namespace ink2o;
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[32]; __shared__ int si[32];
     const float* r = x + static_cast<size_t>(blockIdx.x) * stride;
-    float bv = -INFINITY;
-    int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (better(r[i], i, bv, bi)) {
-            bv = r[i];
-            bi = i;
-        }
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (better(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
+    float bv = -INFINITY; int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) if (better(r[i], i, bv, bi)) { bv = r[i]; bi = i; }
+    for (int o = 16; o > 0; o >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o); if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; } }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
     __syncthreads();
     if (warp != 0) return;
-    const int nw = blockDim.x >> 5;
-    bv = lane < nw ? sv[lane] : -INFINITY;
-    bi = lane < nw ? si[lane] : 0x7fffffff;
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (better(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) {
-        val[blockIdx.x] = bv;
-        id[blockIdx.x] = (bi == 0x7fffffff ? 0 : bi) + base;
-    }
+    bv = lane < nw ? sv[lane] : -INFINITY; bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int o = 16; o > 0; o >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o); if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; } }
+    if (lane == 0) { val[blockIdx.x] = bv; id[blockIdx.x] = (bi == 0x7fffffff ? 0 : bi) + base; }
 }
-
 namespace ink2r {
-
-// sample.cu's keys, unchanged: a draft raced with them lands on the token a keyed draw at that position would take
 __device__ __forceinline__ unsigned long long mix(unsigned long long x) {
-    x ^= x >> 30;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27;
-    x *= 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; return x ^ (x >> 31);
 }
-
 __device__ __forceinline__ float race_uniform(unsigned long long seed, unsigned pos, unsigned id) {
-    unsigned long long x = mix(seed + 0x9E3779B97F4A7C15ull);
-    x = mix(x ^ (static_cast<unsigned long long>(pos) * 0xD1B54A32D192ED03ull));
-    x = mix(x ^ static_cast<unsigned long long>(id));
-    const float u = (static_cast<float>(static_cast<unsigned>(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
-    return fminf(u, __uint_as_float(0x3F7FFFFFu));
+    unsigned long long x = mix(mix(mix(seed + 0x9E3779B97F4A7C15ull) ^ (static_cast<unsigned long long>(pos) * 0xD1B54A32D192ED03ull)) ^ static_cast<unsigned long long>(id));
+    return fminf((static_cast<float>(static_cast<unsigned>(x >> 40)) + 0.5f) * (1.0f / 16777216.0f), __uint_as_float(0x3F7FFFFFu));
 }
-
 }  // namespace ink2r
-
 // One fp32 row's Gumbel race at `pos` under sample.cu's keys (ids base + i): the best score and its id.
-extern "C" __global__ void __launch_bounds__(1024) tf_ink2_race1(const float* __restrict__ x, int n, int base,
-                                                                 unsigned long long seed, float inv_t, unsigned pos,
-                                                                 float* __restrict__ val, int* __restrict__ id) {
+extern "C" __global__ void __launch_bounds__(1024) tf_ink2_race1(const float* __restrict__ x, int n, int base, unsigned long long seed, float inv_t, unsigned pos, float* __restrict__ val, int* __restrict__ id) {
     using namespace ink2o;
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    float bv = -INFINITY;
-    int bi = 0x7fffffff;
+    __shared__ float sv[32]; __shared__ int si[32];
+    float bv = -INFINITY; int bi = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float v = bfr(x[i]) * inv_t - logf(-logf(ink2r::race_uniform(seed, pos, static_cast<unsigned>(base + i))));
-        if (better(v, i, bv, bi)) {
-            bv = v;
-            bi = i;
-        }
+        if (better(v, i, bv, bi)) { bv = v; bi = i; }
     }
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (better(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
+    for (int o = 16; o > 0; o >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o); if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; } }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
     __syncthreads();
     if (warp != 0) return;
-    bv = lane < static_cast<int>(blockDim.x >> 5) ? sv[lane] : -INFINITY;
-    bi = lane < static_cast<int>(blockDim.x >> 5) ? si[lane] : 0x7fffffff;
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (better(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) {
-        val[0] = bv;
-        id[0] = (bi == 0x7fffffff ? 0 : bi) + base;
-    }
+    bv = lane < static_cast<int>(blockDim.x >> 5) ? sv[lane] : -INFINITY; bi = lane < static_cast<int>(blockDim.x >> 5) ? si[lane] : 0x7fffffff;
+    for (int o = 16; o > 0; o >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, bv, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o); if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; } }
+    if (lane == 0) { val[0] = bv; id[0] = (bi == 0x7fffffff ? 0 : bi) + base; }
 }
 
 // fp32 logits rows into bf16 whole rows at column col0: the first n columns rounded, the rest of `width` -inf.

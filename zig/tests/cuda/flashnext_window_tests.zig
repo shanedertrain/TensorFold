@@ -22,14 +22,14 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     const tri: flash.Tri = .{ .s = stream, .own = &glue };
     var identity = try flash.rank_engine.identity(gpu.gpa, gpu.io, dir, context, 32);
     identity.mtp = 1;
-    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait());
+    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait(), true);
     const e = prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir, 2, rank) catch |err| {
         session.poison();
         session.deinit();
         return err;
     };
     session.engine = e;
-    e.collective = &session.collective;
+    e.collective = if (session.collective) |*c| c else null;
     defer {
         session.deinit();
         e.deinit();
@@ -44,7 +44,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     }
     var serial = try session.create(context);
     defer session.drop(&serial);
-    try session.forward(flash.Tri, tri, &serial, ids.items, .{});
+    try session.forward(flash.Tri, tri, &serial, ids.items, .{}, ids.items.len);
     const base = try session.save(&serial, null);
     defer session.dropSaved(base);
     const forced = [_]u32{ 37, 44, 102, 1, 320, 17, 19, 71, 99, 4, 80, 122, 7, 25, 61, 94 };
@@ -52,7 +52,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     const expected = try gpu.gpa.alloc(u8, forced.len * row_bytes);
     defer gpu.gpa.free(expected);
     for (forced, 0..) |token, i| {
-        try session.forward(flash.Tri, tri, &serial, &.{token}, .{});
+        try session.forward(flash.Tri, tri, &serial, &.{token}, .{}, 0);
         @memcpy(expected[i * row_bytes ..][0..row_bytes], serial.logits);
     }
     var window = try session.create(context);
@@ -63,17 +63,17 @@ pub fn run(gpu: check.Gpu, dir: []const u8, rank: usize, port: u16, ids_path: []
     defer gpu.gpa.free(rows);
     for ([_]usize{ 1, 3, 7, 15, 16 }) |keep| {
         try session.restore(&window, null, base);
-        try session.verify(flash.Tri, tri, &window, &draft, &forced);
+        try session.verify(flash.Tri, tri, &window, &draft, &forced, .{});
         try stream.synchronize();
         try cuda.memory.download(e.driver, draft.logits.ptr, std.mem.sliceAsBytes(rows)[0..rows.len]);
         try check.sameBytes("each two-rank window row equals its serial teacher-forced row", rows, expected);
         try session.keep(flash.Tri, tri, &window, &draft, keep);
         try check.expect(window.fed == ids.items.len + keep, "kept prefix position is exact", .{});
         try session.restore(&serial, null, base);
-        for (forced[0..keep]) |token| try session.forward(flash.Tri, tri, &serial, &.{token}, .{});
+        for (forced[0..keep]) |token| try session.forward(flash.Tri, tri, &serial, &.{token}, .{}, 0);
         try check.expect(std.mem.eql(i64, &window.history, &serial.history), "kept host n-gram history matches serial", .{});
-        try session.forward(flash.Tri, tri, &serial, &.{13}, .{});
-        try session.forward(flash.Tri, tri, &window, &.{13}, .{});
+        try session.forward(flash.Tri, tri, &serial, &.{13}, .{}, 0);
+        try session.forward(flash.Tri, tri, &window, &.{13}, .{}, 0);
         try check.sameBytes("rejected suffix cannot change the next row after prefix commit", window.logits, serial.logits);
         check.pass("two-rank forced window: all rows and next row byte-exact at keep={d}/{d}", .{ keep, forced.len });
     }

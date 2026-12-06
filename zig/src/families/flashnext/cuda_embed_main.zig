@@ -7,18 +7,6 @@ const flash = @import("flashnext");
 
 const embed = flash.embed;
 
-fn shardPath(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
-    defer gpa.free(text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
-    defer parsed.deinit();
-    const map = try core.safetensors.index.weightMap(parsed.value);
-    const file = map.get(embed.weight_name) orelse return error.MissingTensor;
-    return std.fs.path.join(gpa, &.{ dir, file.string });
-}
-
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -28,9 +16,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     const token = try std.fmt.parseInt(u32, args[3], 10);
-    const path = try shardPath(gpa, io, args[1]);
-    defer gpa.free(path);
-    var mapped = try embed.Mapped.open(gpa, io, path);
+    var mapped = try embed.Mapped.open(gpa, io, args[1]);
     defer mapped.close();
     const weight = mapped.weight;
     const scales = mapped.scales;

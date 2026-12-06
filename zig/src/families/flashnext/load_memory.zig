@@ -34,16 +34,20 @@ pub fn plan(weights: u64, capacity: usize) !Plan {
 }
 
 pub fn planFor(weights: u64, capacity: usize, second_prompt: bool) !Plan {
+    return planRows(weights, capacity, 1 + @as(u64, @intFromBool(second_prompt)), prompt.PMAX);
+}
+
+/// `planFor` with `planes` prompt planes for chunks of up to `rows` rows (the slice check's single 1,024-row plane).
+pub fn planRows(weights: u64, capacity: usize, planes: u64, comptime rows: usize) !Plan {
     if (capacity < prompt.PMAX or capacity > window.maximum or capacity % 4 != 0) return error.ContextTooLong;
     const cap: u64 = capacity;
-    const planes: u64 = 1 + @as(u64, @intFromBool(second_prompt));
     const so = 48 * 128 * 128 * 4;
     return .{
         .weights = weights,
-        .prompts = planes * prompt.bytes(),
+        .prompts = planes * prompt.bytesFor(rows),
         .attention = 13 * cap * (2304 + 64),
         .states = 36 * (1 + 16 + 4) * (prompt.CS_ROW + so),
-        .selectors = planes * selector(prompt.PMAX, cap) + selector(16, cap) + 2 * (16 * cap + 16 * 2051 * 4 + 4096),
+        .selectors = planes * selector(rows, cap) + selector(16, cap) + 2 * (16 * cap + 16 * 2051 * 4 + 4096),
     };
 }
 

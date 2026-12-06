@@ -7,6 +7,7 @@ const weights = @import("cuda_prompt_wt.zig");
 const mtp = @import("cuda_mtp.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
+const lanes_dflash = @import("cuda_lanes_dflash.zig");
 const snap = @import("cuda_snap.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const Glue = @import("cuda_glue.zig").Glue;
@@ -15,6 +16,8 @@ const slide_mod = @import("cuda_slide.zig");
 const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const draws = @import("cuda_lanes_draws.zig");
+const fast = @import("cuda_window_fast.zig");
 const be = lanes.backend;
 const ring = 1024;
 const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
@@ -38,6 +41,16 @@ pub fn Namespace(comptime Tri: type) type {
         pub const snap_save = snaps.save;
         pub const snap_restore = snaps.restore;
         pub const snap_drop = snaps.drop;
+        /// Host-placed states' pinned buffers: reused when dropped, one pinned ahead, inside the budget (cuda_host_snap
+        pub const snap_charged = snaps.charged;
+        pub const snap_spare = snaps.spare;
+        pub const snap_trim = snaps.trim;
+        pub const snap_reuses = snaps.reuses;
+        /// Where kept states go (native cuda_kv_pool.zig): pinned host memory if the card lacks room, else the device.
+        pub const snap_place = snaps.place;
+        pub const snap_window_bytes = snaps.windowBytes;
+        /// A finished reply's state kept for the next turn (cuda_lanes_end.zig): decoded rows give the prompt pass's bi
+        pub const snap_reply_end = true;
         pub const kept_view = @import("cuda_disk.zig").View(@This()); // their disk image (native/cuda_kept.zig)
         /// TF_FLASHNEXT_KV_PAGES: the pool's lanes, the pages of a request's rows and a drafted window (kvl).
         pub const windowRows = kvl.windowRows;
@@ -47,6 +60,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.kv.paged_only = kvl.pagedOnly() and streams > 0;
         }
         pub fn fits(p: *anyopaque, rows: u32, max_tokens: u32) bool {
+            of(p).settleParked(); // a parked lane's pages are free again before the pool is asked
             return of(p).kv.fits(rows, max_tokens);
         }
         pub fn ledgerPool(p: *anyopaque) ?*@import("core").kv_pool.Pool { // what the host's ledger counts (#1943)
@@ -60,7 +74,13 @@ pub fn Namespace(comptime Tri: type) type {
             pub const min_prompt: u32 = 512;
         };
         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
-        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false };
+        /// The room the CUDA memory budget grants beyond what the process holds now (native/cuda.zig's probe).
+        pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
+        /// kv8: --kv-cache fp8, the attention caches as kv8 rows (int8 codes, an fp16 scale a 32; flashnext_attn.cu).
+        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, kv8: bool = false, drafter: ?[]const u8 = null, room: ?Room = null, auto_streams: u32 = 0 };
+        pub const takes_drafter = true; // --drafter: a DFlash2 draft model (dflash.zig) in place of the head's chains
+        /// --kv-cache unasked: 8-bit caches where they run, bf16 elsewhere (native/cuda.zig asks before the load).
+        pub const kv8Unasked = kvl.kv8Unasked;
         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
         pub const slide = slide_mod.Slide(Tri);
         /// The first file a lesson would rewrite through a link, or null: a teaching copy may hard-link the others.
@@ -80,6 +100,8 @@ pub fn Namespace(comptime Tri: type) type {
             prompt_rows: u32,
             /// Device bytes each admitted stream allocates: its caches (and with the head, its cache and window).
             stream_bytes: usize,
+            /// The host ledger's price of a request when each stream's cache is sized to its request (one rank,
+            per_request: ?@import("core").kv_pool.PerRequest = null,
             /// Every stream allocates its own sequence; none rides on the engine's.
             free_streams: u32 = 0,
             ctx: *anyopaque,
@@ -94,6 +116,13 @@ pub fn Namespace(comptime Tri: type) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
+            /// Kept states may go to pinned host memory (snap_place): one rank on whole windows only.
+            host_snaps: bool = false,
+            /// With host_snaps: the states go to the host whether or not the cache would fit on the card (the two-card
+            snaps_host_first: bool = false,
+            draft_kind: ?[]const u8 = null, // "DFlash2" with --drafter (the server's status names it)
+            /// The window the load sized for `auto_streams` streams (null: `Options.context` stands).
+            window: ?usize = null,
         };
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
@@ -138,11 +167,15 @@ pub fn Namespace(comptime Tri: type) type {
             filled: ?usize = 0,
             /// Where its caches came from: the pool's lanes, or its own (the one a pool leaves beside it).
             from: kvl.From = .none,
-            /// Its sequence's and draft's fixed-size buffers' blocks (Parts), given back when it drops.
+            /// Its sequence's, KV cache's, and draft's pooled blocks (Parts), given back when it drops.
             part_seq: ?cuda.DeviceBuffer = null,
+            part_kv: ?cuda.DeviceBuffer = null,
             part_draft: ?cuda.DeviceBuffer = null,
             /// Kept states its current prompt chunk fills on the way, until the cache takes them
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
+            slot: ?@import("dflash.zig").Slot = null, // DFlash2's ring and last verify rows (--drafter)
+            /// Realized accepted drafts per round EMA for adaptive MoE draft width (bit-exact speculative control).
+            acc_ema: f32 = 3.0,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
@@ -159,6 +192,7 @@ pub fn Namespace(comptime Tri: type) type {
             vision: ?*@import("cuda_images.zig").Vision = null,
             ranks: ?*ranks.Session = null,
             head: ?*mtp.Head = null,
+            dflash: ?*@import("dflash.zig").Drafter = null, // --drafter's: it drafts, the head's draws still verify
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
@@ -175,13 +209,23 @@ pub fn Namespace(comptime Tri: type) type {
             /// --slide: the pocket's layout, from config.json at load.
             lay: living.Layout = undefined,
             kv: kvl.State = .{},
+            /// Kept prompt states in pinned host memory (snap_place found no room on the card), else on the device.
+            snap_host: bool = false,
+            /// With snap_host: dropped states' pinned buffers for reuse, and one pinned ahead (cuda_host_snaps.zig).
+            host_pool: ?@import("cuda_host_snaps.zig").Pool = null,
+            /// The context a thread pinning ahead binds before it pins.
+            cuda_ctx: ?*const cuda.Context = null,
+            /// A reply end's copy was queued on `stream` and not waited for (cuda_lanes_snap.save): its lane parks.
+            reply_copy: bool = false,
+            /// The lane of a finished reply whose kept state is still copying out of it: freed by settleParked.
+            parked: ?Lane = null,
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
             }
 
             pub fn ops(self: *Cuda) Ops {
-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .main = if (self.ranks != null) .{
+                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
                     .verify = mainVerify,
@@ -191,12 +235,15 @@ pub fn Namespace(comptime Tri: type) type {
 
             fn mainForward(ptr: *anyopaque, q: *prompt.Seq, ids: []const u32, hooks: prompt.batch.Hooks) anyerror!void {
                 const self = of(ptr);
-                return self.ranks.?.forward(Tri, self.tri(), q, ids, hooks);
+                return self.ranks.?.forward(Tri, self.tri(), q, ids, hooks, 0);
             }
 
             fn mainVerify(ptr: *anyopaque, q: *prompt.Seq, d: *mtp.Draft, ids: []const u32) anyerror!void {
                 const self = of(ptr);
-                return self.ranks.?.verify(Tri, self.tri(), q, d, ids);
+                // with DFlash2 its taps at the drafter's cursor, on rank 1 at the same row
+                const dr = self.dflash orelse return self.ranks.?.verify(Tri, self.tri(), q, d, ids, .{});
+                const row = [_]u32{@intCast(dr.cursor)};
+                return self.ranks.?.verify(Tri, self.tri(), q, d, ids, .{ .rows = &row, .taps = dr.stepTaps() });
             }
 
             fn mainRollback(ptr: *anyopaque, q: *prompt.Seq, d: *mtp.Draft, keep: usize) anyerror!void {
@@ -208,6 +255,7 @@ pub fn Namespace(comptime Tri: type) type {
                 const scoring_table: be.Backend.VTable = .{
                     .prefill = prefillFn,
                     .prefill_step = prefillStepFn,
+                    .prefill_steps = @import("cuda_lanes_share.zig").Steps(Cuda, Tri).call,
                     .cancel_prefill = cancelPrefillFn,
                     .first = firstFn,
                     .queue = queueFn,
@@ -221,8 +269,15 @@ pub fn Namespace(comptime Tri: type) type {
                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
                     .first_masked = firstMaskedFn,
                 };
-                const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
-                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+                // two ranks take prompt chunks one stream at a time unless overlap optimization enables paired/shared
+                const ranked_table = comptime blk: {
+                    var t = @import("cuda_score.zig").withoutScore(scoring_table);
+                    t.prefill_steps = null;
+                    break :blk t;
+                };
+                const ranked_opt_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+                const vt = if (self.ranks == null) &scoring_table else if (@import("dflash.zig").overlapOptOn()) &ranked_opt_table else &ranked_table;
+                return .{ .ptr = self, .warm_images = false, .chunk_invariant = true, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = vt };
             }
 
             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
@@ -262,22 +317,25 @@ pub fn Namespace(comptime Tri: type) type {
 
             /// The token after seq.logits' row at `position`, within `mask` if any: the draw serial decoding makes.
             fn tokenAt(self: *Cuda, seq: *prompt.Seq, s: *lanes.Stream, position: u64, mask: []const u32) !u32 {
-                if (s.sampling == null and mask.len == 0) return prompt.argmax(seq.logits);
-                const row = try self.gpa.alloc(u16, prompt.vocabulary);
-                defer self.gpa.free(row);
-                for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, seq.logits[2 * i ..][0..2], .little);
-                if (mask.len > 0) mtp.maskRow(row, mask);
-                return mtp.drawRow(self.gpa, row, null, position, s.sampling);
+                return draws.one(self.gpa, .{ .logits = seq.logits, .sampling = s.sampling, .position = position, .mask = mask });
             }
 
             pub fn lane(self: *Cuda, s: *lanes.Stream) !*Lane {
                 return self.lanes.getPtr(s) orelse return error.UnknownStream;
             }
 
+            /// A parked lane dropped once its reply end's copy is done (the stream waited for first).
+            pub fn settleParked(self: *Cuda) void {
+                var l = self.parked orelse return;
+                self.parked = null;
+                dropLane(self, &l); // drains the stream first: the queued copy lands before any buffer goes back
+            }
+
             /// The stream's caches, from the kept state the cache names on a restore; its prompt pass starts there.
-            fn open(self: *Cuda, s: *lanes.Stream) !*Lane {
+            pub fn open(self: *Cuda, s: *lanes.Stream) !*Lane {
                 const ids = s.prompt();
                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
+                self.settleParked(); // its buffers back to the parts and pool before this lane takes any
                 const gop = try self.lanes.getOrPut(self.gpa, s);
                 if (gop.found_existing) dropLane(self, gop.value_ptr);
                 const drafting = self.head != null and s.drafts;
@@ -289,14 +347,32 @@ pub fn Namespace(comptime Tri: type) type {
                 // a window's rows past the reply's last token (its drafts) still need cache slots
                 const cap = @min(ids.len + s.max_new + (if (drafting) mtp.bufferRows() else 0), prompt.max_tokens);
                 const from = self.kv.choose();
-                // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
+                // a contiguous lane's fixed-size and KV blocks from the parts kept from an earlier stream (1-card or TP
                 var part_seq: ?cuda.DeviceBuffer = null;
-                if (self.parts.on and self.ranks == null and from != .pool) part_seq = Parts.take(&self.parts.seqs, self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads)) catch null;
-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
-                    if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+                var part_kv: ?cuda.DeviceBuffer = null;
+                if (self.parts.on and from != .pool) {
+                    if (self.parts.takeSeq(self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads))) |bs| {
+                        if (self.parts.takeKv(self.engine.driver, seq_parts.kvBlockBytes(cap, self.engine.heads))) |bk| {
+                            part_seq = bs;
+                            part_kv = bk;
+                        } else |_| {
+                            self.parts.giveSeq(self.gpa, bs);
+                        }
+                    } else |_| {}
+                }
+                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r|
+                    (if (part_seq != null and part_kv != null) r.createIn(cap, part_seq.?, part_kv.?) else r.create(cap))
+                else if (from == .pool)
+                    self.kv.pool.?.open(cap)
+                else if (part_seq != null and part_kv != null)
+                    seq_parts.newSeqBlocks(self.engine, cap, part_seq.?, part_kv.?)
+                else
+                    self.engine.newSeq(cap)) catch |err| {
+                    if (part_seq) |b| self.parts.giveSeq(self.gpa, b);
+                    if (part_kv) |b| self.parts.giveKv(self.gpa, b);
                     self.lanes.removeByPtr(gop.key_ptr);
                     return err;
-                }, .from = from, .part_seq = part_seq };
+                }, .from = from, .part_seq = part_seq, .part_kv = part_kv };
                 self.kv.opened(from);
                 const l = gop.value_ptr;
                 l.seq.untaught = s.untaught;
@@ -305,40 +381,47 @@ pub fn Namespace(comptime Tri: type) type {
                     self.lanes.removeByPtr(gop.key_ptr);
                 }
                 if (drafting and from != .pool and l.part_seq != null) {
-                    l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
-                    l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
-                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+                    l.part_draft = try self.parts.takeDraft(self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, lanes_dflash.draftRows(self), self.engine.heads));
+                    l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, lanes_dflash.draftRows(self), self.engine.heads, l.part_draft.?, self.dflash == null);
+                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else if (self.dflash != null) try mtp.Draft.initWindows(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.heads) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
                 if (l.draft) |*d| d.label = s.id;
+                if (self.dflash != null) try lanes_dflash.openSlot(self, l);
                 s.cached = 0;
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
-                if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len);
+                if (self.ranks == null) {
+                    try snaps.resumeKept(self, s, l, ids.len);
+                    if (l.filled) |at| if (at > 0) if (l.slot) |*sl| self.dflash.?.restart(sl, at);
+                }
                 if (s.images.len != 0) {
                     const v = self.vision orelse return error.VisionNotEnabled;
                     l.seq.media = try v.state(ids, s.images, if (self.ranks == null) l.filled.? else 0);
                     if (self.ranks) |r| try r.setMedia(&l.seq);
                 }
                 if (l.draft) |*d| d.media = if (l.seq.media) |*m| m.view() else null;
-                if (self.ranks != null) try snaps.resumeKept(self, s, l, ids.len);
+                if (self.ranks != null) {
+                    try snaps.resumeKept(self, s, l, ids.len);
+                    if (l.filled) |at| if (at > 0) if (l.slot) |*sl| self.dflash.?.restart(sl, at);
+                }
                 return l;
             }
-            /// One prompt chunk, rows picked as it starts (busy for a warm pass), cut at an unkept mark; true at last.
-            fn step(self: *Cuda, s: *lanes.Stream, l: *Lane, _: u32) !bool {
+            /// One prompt chunk, rows picked as it starts, cut at a mark it cannot keep on the way; true once the last.
+            pub fn step(self: *Cuda, s: *lanes.Stream, l: *Lane, max_rows: u32) !bool {
                 const ids = s.prompt();
                 const at = l.filled orelse return true;
                 if (s.isCancelled()) {
                     s.keepInterruptedPrefill(@intCast(at));
                     return error.Cancelled;
                 }
-                const rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
+                const rows = capped(@import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk), max_rows);
                 var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
                 defer snaps.dropPrepared(self, l);
                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
                 const last = cut.stop == ids.len;
                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 if (l.draft) |*d| {
-                    try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                    try lanes_dflash.prefillChunk(self, l, d, ids, at, cut.stop, marks);
                 } else if (self.ranks) |r| {
-                    try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
+                    try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true }, 0);
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
                 l.filled = if (last) null else cut.stop;
                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
@@ -357,12 +440,23 @@ pub fn Namespace(comptime Tri: type) type {
 
         pub fn follow(ptr: *anyopaque) anyerror!void {
             const self = of(ptr);
-            return self.ranks.?.follow(Tri, self.tri(), self.logits.ptr);
+            const r = self.ranks.?;
+            // --drafter at --tp 2: rank 1's drafter follows rank 0's calls (a ring a sequence) for the whole loop
+            if (self.dflash) |dr| {
+                var f: @import("dflash_ranks.zig").Follower(Tri) = .{ .gpa = self.gpa, .dr = dr, .e = self.engine, .tri = self.tri(), .parts = &r.parts };
+                defer f.deinit();
+                r.drafter_hook = f.hook();
+                defer r.drafter_hook = null;
+                return r.follow(Tri, self.tri(), self.logits.ptr);
+            }
+            return r.follow(Tri, self.tri(), self.logits.ptr);
         }
 
         pub fn release(p: *anyopaque) void {
             const own: *Cuda = @ptrCast(@alignCast(p));
+            @import("cuda_lanes_share.zig").report();
             cuda.completion.drain(own.engine.driver, own.stream, "flashnext: release did not drain");
+            own.settleParked();
             var it = own.lanes.valueIterator();
             while (it.next()) |l| dropLane(own, l);
             own.lanes.deinit(own.gpa);
@@ -370,9 +464,11 @@ pub fn Namespace(comptime Tri: type) type {
             own.engine.round_graph.clear();
             own.logits.free();
             if (own.head) |h| h.deinit();
+            if (own.dflash) |dr| dr.deinit();
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
             if (own.kv.pool) |kp| kp.deinit();
+            if (own.host_pool) |*hp| hp.deinit();
             own.engine.deinit();
             if (own.set) |*x| x.deinit();
             own.glue.deinit();
@@ -384,12 +480,15 @@ pub fn Namespace(comptime Tri: type) type {
             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
             snaps.dropPrepared(self, l);
             if (l.draft) |*d| d.deinit();
+            lanes_dflash.dropSlot(self, l);
             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
             // the blocks after both: a state / spare swap may have left views of each in the other
-            if (l.part_draft) |b| Parts.give(&self.parts.drafts, self.gpa, b);
-            if (l.part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+            if (l.part_draft) |b| self.parts.giveDraft(self.gpa, b);
+            if (l.part_seq) |b| self.parts.giveSeq(self.gpa, b);
+            if (l.part_kv) |b| self.parts.giveKv(self.gpa, b);
             l.part_draft = null;
             l.part_seq = null;
+            l.part_kv = null;
         }
 
         fn of(ptr: *anyopaque) *Cuda {
@@ -405,11 +504,17 @@ pub fn Namespace(comptime Tri: type) type {
         }
 
         /// One chunk of the stream's prompt between the other streams' rounds; the first call opens its caches.
-        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
+        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
             const self = of(ptr);
             if (self.lanes.getPtr(s) == null and self.kv.waits(s.prompt().len + s.max_new, self.lanes.count())) return false;
             const l = if (self.lanes.getPtr(s)) |x| (if (x.filled != null) x else try self.open(s)) else try self.open(s);
-            return self.step(s, l, 0);
+            @import("cuda_lanes_share.zig").counts.alone += 1;
+            return self.step(s, l, max_rows);
+        }
+
+        /// A pass's rows under the host's cap (--decode-share's chunk hint; 0: none).
+        fn capped(rows: usize, max_rows: u32) usize {
+            return if (max_rows == 0) rows else @max(1, @min(rows, max_rows));
         }
 
         fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
@@ -431,11 +536,7 @@ pub fn Namespace(comptime Tri: type) type {
             return self.take(try self.tokenAt(&l.seq, s, position, mask));
         }
 
-        fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
-            _ = ptr;
-            _ = s;
-            _ = feed;
-            _ = position;
+        fn queueFn(_: *anyopaque, _: *lanes.Stream, _: be.Feed, _: u64) anyerror!u64 {
             return error.NotPipelined;
         }
 
@@ -446,145 +547,23 @@ pub fn Namespace(comptime Tri: type) type {
         }
 
         /// A drafting stream's window in one batched pass; streams without drafts share rounds, each row its own bits.
-        fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-            const self = of(ptr);
-            const seqs = try self.gpa.alloc(*prompt.Seq, windows.len);
-            defer self.gpa.free(seqs);
-            const ids = try self.gpa.alloc(u32, windows.len);
-            defer self.gpa.free(ids);
-            const at_window = try self.gpa.alloc(usize, windows.len);
-            defer self.gpa.free(at_window);
-            const row_ids = try self.gpa.alloc([mtp.max_rows]u32, windows.len);
-            defer self.gpa.free(row_ids);
-            const drafted = try self.gpa.alloc(usize, windows.len);
-            defer self.gpa.free(drafted);
-            var plain: usize = 0;
-            var held: usize = 0;
-            for (windows, out, 0..) |w, *o, wi| {
-                if (w.held != 0 or w.parents != null) return error.HeldDraftsNotBuilt;
-                const l = try self.lane(w.stream);
-                const rows = w.rows();
-                if (l.draft != null) {
-                    if (rows > mtp.window()) return error.WindowTooWide;
-                    for (w.positions, 0..) |p, r| if (p != l.seq.fed + 1 + r) return error.PositionMismatch;
-                    row_ids[wi][0] = w.pending;
-                    @memcpy(row_ids[wi][1..rows], w.tokens);
-                    drafted[held] = wi;
-                    held += 1;
-                } else {
-                    if (rows != 1) return error.CannotRewind;
-                    if (w.positions[0] != l.seq.fed + 1) return error.PositionMismatch;
-                    seqs[plain] = &l.seq;
-                    ids[plain] = w.pending;
-                    at_window[plain] = wi;
-                    plain += 1;
-                }
-                if (w.tokens.len > 0) @memcpy(o.drafts[0..w.tokens.len], w.tokens);
-            }
-            const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
-            const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
-            try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
-            var at: usize = 0;
-            while (at < plain) : (at += round_streams) {
-                const n = @min(round_streams, plain - at);
-                if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
-            }
-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
-        }
-
-        /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
-        fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
-            const self = of(ptr);
-            for (windows, paths) |w, path| {
-                if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
-                for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
-                const l = try self.lane(w.stream);
-                if (l.draft) |*d| try self.ops().rollback(&l.seq, d, path.len) else if (path.len != w.rows()) return error.CannotRewind;
-            }
-        }
-
-        /// The head absorbs the kept rows and chains the next window's drafts (Python decode.draft).
-        fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
-            const self = of(ptr);
-            if (self.head == null) return error.NoDraftHead;
-            defer lanes_draft.depthLog(self, requests);
-            const rule = lanes_draft.rule(self, requests.len);
-            // a shared round's chains: their heads in one pass a step (the drafts each would get alone)
-            var batched: [mtp_ops.max_lanes]bool = @splat(false);
-            if (lanes_draft.batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try lanes_draft.batched(self, requests, &batched);
-            for (requests, 0..) |r, ri| {
-                if (ri < batched.len and batched[ri]) continue;
-                if (r.lanes != null) return error.TreesNotBuilt;
-                const l = try self.lane(r.stream);
-                const d = if (l.draft) |*x| x else return error.NoDraftHead;
-                // the window's kept rows: rollback is idempotent, so a later keep finds it done
-                if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
-                    if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
-                }
-                if (r.position != l.seq.fed + 1) return error.PositionMismatch;
-                // the window's rows past the cache's room cannot run: fewer drafts there
-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
-                if (r.rows) |path| {
-                    for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
-                    if (r.follow.len < path.len) return error.PositionMismatch;
-                    try self.ops().draft(d, r.follow[0..path.len], d.streams.ptr, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
-                } else {
-                    const first = self.value(r.first orelse return error.NoFirstToken);
-                    try self.ops().draft(d, &.{first}, d.prompt_last, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
-                }
-            }
-        }
-
-        /// The held chain as host tokens: the round loop verifies them as it would copied ones.
-        fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
-            const self = of(ptr);
-            const l = try self.lane(s);
-            if (l.draft == null) return null;
-            return .{ .count = @intCast(l.chain.n), .tokens = try gpa.dupe(u32, l.chain.slice()) };
-        }
-
-        /// Each held draft's chain chance under the head (windows.nodeChances): p1 * ... * pj at temperature 1.
-        fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
-            const self = of(ptr);
-            const l = try self.lane(s);
-            if (l.draft == null or out.len > l.chain.n) return false;
-            var chance: f64 = 1;
-            for (out, l.chain.probs[0..out.len]) |*o, p| {
-                chance *= p;
-                o.* = chance;
-            }
-            return true;
-        }
-
-        fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
-            const self = of(ptr);
-            if (self.lanes.fetchRemove(s)) |kv| {
-                var l = kv.value;
-                // its rounds drain first, or the process ends: a failed wait never frees what the GPU may still use
-                @import("qwen_vision").completion.drain(self.engine.driver, self.stream);
-                dropLane(self, &l);
-            }
-        }
-
+        const draft_hooks = @import("cuda_lanes_hooks.zig").Hooks(Tri, Cuda, dropLane);
+        const verifyFn = draft_hooks.verifyFn;
+        const keepFn = draft_hooks.keepFn;
+        const draftFn = draft_hooks.draftFn;
+        const treeFn = draft_hooks.treeFn;
+        const probabilitiesFn = draft_hooks.probabilitiesFn;
+        const releaseFn = draft_hooks.releaseFn;
         test {
+            _ = @import("cuda_lane_parts.zig");
             _ = @import("cuda_images_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_lanes_restore_test.zig").Cases(Cuda, Cuda.open, snaps.restore, dropLane);
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
-        }
-
-        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {
-            const env = @import("sys").env;
-            // every driver entry point undefined: the refusal must come before the first call
-            var driver: cuda.Driver = undefined;
-            const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
-            // a chunk the table refuses is named at startup, so it never reaches the reader's own BadChunk
-            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads } }) |bad| {
-                _ = env.setenv(bad[0], bad[1], 1);
-                defer _ = env.unsetenv(bad[0]);
-                try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
-            }
+            _ = @import("cuda_lanes_open_test.zig").Cases(open);
+            _ = @import("cuda_solo_fit.zig");
+            _ = @import("cuda_auto_window.zig");
         }
     };
 }

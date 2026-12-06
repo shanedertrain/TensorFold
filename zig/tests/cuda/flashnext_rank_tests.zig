@@ -154,10 +154,10 @@ fn sleepSixTenths() void {
 /// Rank 1 loads past the first collective's bound (`late`) or fails its load and leaves (`gone`) while rank 0 waits.
 fn startWait(gpu: check.Gpu, rank: usize, port: u16, mode: []const u8) !void {
     const late = std.mem.eql(u8, mode, "late");
-    const s = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, std.mem.zeroes(flash.rank_engine.Identity), 30_000);
+    const s = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, std.mem.zeroes(flash.rank_engine.Identity), 30_000, true);
     var stream = try cuda.Stream.init(gpu.d, true);
     defer stream.deinit();
-    const delay_ms = if (late) s.collective.timeout_ms + 5_000 else 1_000;
+    const delay_ms = if (late) s.collective.?.timeout_ms + 5_000 else 1_000;
     if (rank == 1) {
         sleepMs(delay_ms);
         if (!late) {
@@ -177,14 +177,14 @@ fn startWait(gpu: check.Gpu, rank: usize, port: u16, mode: []const u8) !void {
     }
     if (!late) {
         try check.expect(if (result) |_| false else |err| err == error.RankDisconnected, "rank 0: a peer that leaves ends the wait as RankDisconnected", .{});
-        try check.expect(s.stopped and s.collective.failed and s.collective.comm == null, "rank 0: the session is poisoned and its communicator aborted", .{});
+        try check.expect(s.stopped and s.collective.?.failed and s.collective.?.comm == null, "rank 0: the session is poisoned and its communicator aborted", .{});
         try check.expect(waited < delay_ms + 10_000, "rank 0: the wait ends within 10 s of the peer leaving ({d} ms)", .{waited});
         check.pass("rank 0: peer left during the wait; RankDisconnected after {d} ms", .{waited});
         return;
     }
     try result;
     try check.expect(s.benchmark_group != null, "rank {d}: the first collective gathered both ranks", .{rank});
-    if (rank == 0) try check.expect(waited > s.collective.timeout_ms, "rank 0: waited {d} ms, past the collective's {d} ms", .{ waited, s.collective.timeout_ms });
+    if (rank == 0) try check.expect(waited > s.collective.?.timeout_ms, "rank 0: waited {d} ms, past the collective's {d} ms", .{ waited, s.collective.?.timeout_ms });
     _ = try s.room(std.math.maxInt(u64));
     check.pass("rank {d}: first collective after rank 1 loaded {d} ms late; waited {d} ms", .{ rank, delay_ms, waited });
 }
@@ -212,15 +212,15 @@ fn graphEof(gpu: check.Gpu, c: *flash.collective.Collective, stream: cuda.Stream
     try c.sum(stream, values.ptr, 2);
     var graph = try cuda.graph.endCapture(stream);
     capturing = false;
-    cache.exec = graph.instantiate() catch |err| {
+    cache.entries[0].exec = graph.instantiate() catch |err| {
         graph.deinit();
         return err;
     };
     graph.deinit();
     c.round_graph = &cache;
     defer c.round_graph = null;
-    try cache.exec.?.upload(stream);
-    try cache.exec.?.launchOn(stream);
+    try cache.entries[0].exec.?.upload(stream);
+    try cache.entries[0].exec.?.launchOn(stream);
     try c.finish(stream);
     var got: [2]f32 = undefined;
     try values.download(0, std.mem.asBytes(&got));
@@ -237,7 +237,7 @@ fn graphEof(gpu: check.Gpu, c: *flash.collective.Collective, stream: cuda.Stream
     const started = wire.now();
     completeSum(c, stream, values.ptr, 2, false) catch |err| {
         try check.expect(err == error.RankDisconnected or err == error.RankTimeout or err == error.NcclFailed, "graph EOF is surfaced as a rank failure ({s})", .{@errorName(err)});
-        try check.expect(c.failed and c.comm == null and c.round_graph == null and cache.exec == null and cache.key == null, "graph EOF clears communicator and decode graph", .{});
+        try check.expect(c.failed and c.comm == null and c.round_graph == null and cache.entries[0].exec == null, "graph EOF clears communicator and decode graph", .{});
         try check.expect(wire.now() - started < 3 * std.time.ns_per_s, "graph EOF terminates within bound", .{});
         try std.testing.expectError(error.RankDisconnected, c.sum(stream, values.ptr, 2));
         check.pass("rank 0: graph EOF returned {s}, released graph/comm, and refused reuse", .{@errorName(err)});

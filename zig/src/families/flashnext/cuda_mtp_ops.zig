@@ -12,7 +12,7 @@ const plan = @import("cuda_mtp_plan.zig");
 const roll = @import("cuda_mtp_roll.zig");
 const pieces = @import("cuda_mtp_pieces.zig");
 const draw = @import("cuda_mtp_draw.zig");
-const graph_tail = @import("cuda_graph_tail.zig");
+const verifyTail = @import("cuda_mtp_tail.zig").verifyTail;
 const module = @This();
 
 /// One group of lanes in the batched head's pass: the lanes' drafts, their rows and whether the head scores.
@@ -57,7 +57,7 @@ fn cint(v: usize) c_int {
 }
 
 /// A lane of the head's grouped pass: its draft's cache and pages at its length, as the lone head's pass reads them.
-fn headLane(d: *Draft, rows: usize, score_rows: u64) batch.Lane {
+pub fn headLane(d: *Draft, rows: usize, score_rows: u64) batch.Lane {
     return .{ .seq = .{ .media = null, .conv = &.{}, .state = &.{}, .kc = (&d.kc)[0..1], .vc = (&d.vc)[0..1], .ikc = (&d.ikc)[0..1], .pooled = (&d.pooled)[0..1], .pg = d.pg, .tail = d.kc, .history = &d.unused_history, .cap = d.cap, .scores = score_rows }, .pos = d.len, .rows = rows };
 }
 
@@ -81,36 +81,6 @@ pub const Main = struct {
     rollback: *const fn (*anyopaque, *prompt.Seq, *Draft, usize) anyerror!void,
 };
 
-/// Tail work only on one GPU; rank-side Ops has no head, so its eager pass and draw keep their own reductions.
-fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hooks: batch.Hooks, keeps: bool) !void {
-    const n = ids.len;
-    const ahead = d.best_ahead;
-    d.best_ahead = false;
-    d.best_queued = false;
-    if (graph_tail.on() and o.e.collective == null) {
-        // the same copies and row best in the same order, inside the window's graph when it has one
-        var tail: graph_tail.Tail = .{};
-        if (keeps) {
-            tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = ple_tail_n * wide * 2 };
-            tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wide * 2 };
-        }
-        if (ahead) {
-            tail.head = o.h;
-            tail.scores = d.logits.ptr;
-            tail.vocab = vocab;
-            tail.rows = n;
-            tail.best = d.best.ptr;
-        }
-        var with = hooks;
-        with.tail = &tail;
-        try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, with);
-        d.best_queued = ahead;
-    } else {
-        if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
-        try o.e.forward(@TypeOf(o.tri), o.tri, seq, ids, hooks);
-        if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow, n * wide * 2);
-    }
-}
 /// The head's work over a sequence: prompt pass, verify windows, rollback, forward and chains; `Tri` launches kernels.
 pub fn Ops(comptime Tri: type) type {
     return struct {
@@ -118,6 +88,8 @@ pub fn Ops(comptime Tri: type) type {
         tri: Tri,
         h: *Head,
         main: ?Main = null,
+        /// Where a verify's rows' DFlash2 taps go (the drafter's next rows), when DFlash2 drafts.
+        taps: ?@import("dflash_taps.zig").Taps = null,
 
         const Self = @This();
 
@@ -126,7 +98,7 @@ pub fn Ops(comptime Tri: type) type {
             return o.e.forward(Tri, o.tri, seq, ids, hooks);
         }
 
-        fn stream(o: Self) cuda.Stream {
+        pub fn stream(o: Self) cuda.Stream {
             return o.e.stream.*;
         }
 
@@ -184,7 +156,7 @@ pub fn Ops(comptime Tri: type) type {
                 .tri = tri,
                 .k = &e.batch_k,
                 .s = s,
-                .m = .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .layers = (&h.layer)[0..1], .mixer = h.mixer, .head = h.draft, .ngram = &e.ngram },
+                .m = .{ .table = e.table.view(), .layers = (&h.layer)[0..1], .mixer = h.mixer, .head = h.draft, .ngram = &e.ngram },
                 .seq = .{ .media = d.media, .conv = &.{}, .state = &.{}, .kc = (&d.kc)[0..1], .vc = (&d.vc)[0..1], .ikc = (&d.ikc)[0..1], .pooled = (&d.pooled)[0..1], .pg = d.pg, .tail = d.kc, .history = &d.unused_history, .cap = d.cap, .scores = score_rows },
                 .hooks = .{ .logits = .none },
             };
@@ -298,7 +270,7 @@ pub fn Ops(comptime Tri: type) type {
                 .tri = tri,
                 .k = &e.batch_k,
                 .s = s,
-                .m = .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .layers = (&h.layer)[0..1], .mixer = h.mixer, .head = h.draft, .ngram = &e.ngram },
+                .m = .{ .table = e.table.view(), .layers = (&h.layer)[0..1], .mixer = h.mixer, .head = h.draft, .ngram = &e.ngram },
                 .seq = lane_buf[0].seq,
                 .hooks = .{ .logits = .none },
                 .lanes = lane_buf[0..n_l],
@@ -318,35 +290,84 @@ pub fn Ops(comptime Tri: type) type {
 
         /// One forward over the window `ids` from seq.fed: each row's scores in d.logits, its streams in d.streams.
         pub fn verify(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32) !void {
-            if (o.main) |m| return m.verify(m.ptr, seq, d, ids);
-            o.e.round_graph.clear();
+            return o.verifyPick(seq, d, ids, null, false);
+        }
+
+        /// `verify` with optional two-card cross-card greedy head pick (`do_pick`, leader ids into `picks`).
+        pub fn verifyPick(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, picks: ?[]u32, do_pick: bool) !void {
+            return o.verifyHead(seq, d, ids, picks, do_pick, 0, false);
+        }
+
+        /// `verify` with optional two-card head reduction (greedy `do_pick` or sampled `topk_k` in `1..=256`).
+        pub fn verifyHead(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, picks: ?[]u32, do_pick: bool, topk_k: u16, download_topk: bool) !void {
+            if (!do_pick and topk_k == 0) if (o.main) |m| return m.verify(m.ptr, seq, d, ids);
+            const tp2 = @import("cuda_tp2.zig");
             const n = ids.len;
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads; // its spares swap with the sequence's states
+            if (do_pick) {
+                if (o.e.tp2 == null or topk_k != 0) return error.UnexpectedTensor;
+                if (picks) |pk| if (pk.len != n) return error.UnexpectedTensor;
+            }
+            if (topk_k != 0) {
+                if (o.e.tp2 == null or topk_k > tp2.topk_max) return error.UnexpectedTensor;
+            }
             d.settle(seq);
             const keeps = try o.lateBefore(seq, d, n);
             d.fed0 = seq.fed;
             d.rows = n;
             d.history = seq.history;
             @memcpy(d.ids[0..n], ids);
-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
+            const head_pick: u64 = if (do_pick) try o.e.pickPairs(n) else 0;
+            const head_topk_buf: u64 = if (topk_k != 0) try o.e.topkBuf(n, topk_k) else 0;
+            const hooks: batch.Hooks = .{
+                .logits = .all,
+                .logits_out = d.logits.ptr,
+                .keep = if (keeps) &d.keep else null,
+                .streams = d.streams.ptr,
+                .taps = o.taps,
+                .host_logits = if (do_pick or topk_k != 0) false else @import("cuda_batch_state.zig").verifyHostLogits(),
+                .head_pick = head_pick,
+                .head_topk_buf = head_topk_buf,
+                .head_topk_k = topk_k,
+            };
             try verifyTail(o, seq, d, ids, hooks, keeps);
             d.open = keeps;
+            if (do_pick) if (picks) |pk| {
+                try o.e.round_ids.?.queuePairs(o.stream(), n);
+                try o.e.complete();
+                for (pk, o.e.round_ids.?.gotPairs(n)) |*id, pair| id.* = pair.id;
+            };
+            if (topk_k != 0 and download_topk) {
+                try o.e.round_ids.?.queueTopk(o.stream(), 2 * tp2.topkLayout(n, topk_k).slab);
+                try o.e.complete();
+            }
         }
 
         /// Several streams' windows in one forward, each left as its `verify` leaves it; `out` takes all rows' scores.
         pub fn verifyMany(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64) !void {
+            return o.verifyManyHead(seqs, ds, idss, out, null, false, 0, false);
+        }
+
+        /// `verifyMany` with optional two-card cross-card greedy head pick (`do_pick`, leader ids into `picks`).
+        pub fn verifyManyPick(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64, picks: ?[]u32, do_pick: bool) !void {
+            return o.verifyManyHead(seqs, ds, idss, out, picks, do_pick, 0, false);
+        }
+
+        /// `verifyMany` with optional two-card head reduction (greedy `do_pick` or sampled `topk_k` in `1..=256`).
+        pub fn verifyManyHead(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64, picks: ?[]u32, do_pick: bool, topk_k: u16, download_topk: bool) !void {
             if (o.main != null) return error.UnsupportedRankOperation;
+            try o.e.joinRollback();
             // every window refused before any stream's state moves
             for (seqs, idss, ds) |seq, ids, d| {
                 if (!mtp.rowsOk(ids.len)) return error.WindowTooWide;
                 if (seq.fed + ids.len > seq.cap) return error.PromptTooLong;
                 if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
             }
-            o.e.round_graph.clear();
             const wins = try o.e.gpa.alloc(prompt.Engine.Window, seqs.len);
             defer o.e.gpa.free(wins);
+            const fuse_ple = @import("cuda_batch_gdn_lanes.zig").rollbackStageOn();
             for (seqs, ds, idss, wins) |seq, d, ids, *w| {
                 const n = ids.len;
                 d.settle(seq);
@@ -355,16 +376,68 @@ pub fn Ops(comptime Tri: type) type {
                 d.rows = n;
                 d.history = seq.history;
                 @memcpy(d.ids[0..n], ids);
-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
+                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null) 0 else d.streams.ptr, .logits = d.logits.ptr };
             }
-            try o.e.windows(Tri, o.tri, wins, out);
+            try o.e.windowsHead(Tri, o.tri, wins, out, o.taps, picks, do_pick, topk_k, download_topk);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;
-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
+                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
                 d.open = keeps;
                 row0 += ids.len;
+            }
+        }
+
+        /// Several lanes' `rollback`s (`keeps[i]` rows of `ds[i]`'s window on `seqs[i]`), the lanes that replay the Del
+        pub fn rollbackMany(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, keeps: []const usize) !void {
+            if (o.main != null) return error.UnsupportedRankOperation;
+            const e = o.e;
+            const s = if (e.batch_s) |*bs| bs else return error.CannotRewind;
+            var qs: [roll.lanes_max]*prompt.Seq = undefined;
+            var wd: [roll.lanes_max]*Draft = undefined;
+            var ks: [roll.lanes_max]usize = undefined;
+            var rows: usize = 0;
+            var n: usize = 0;
+            for (seqs, ds, keeps) |seq, d, keep| {
+                // a lane the batch cannot take (a whole or settled keep, a pending-row log) goes its own way
+                if (d.log != null or keep == 0 or keep >= d.rows or !d.open) {
+                    try o.rollback(seq, d, keep);
+                    continue;
+                }
+                if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
+                for (e.layers[0..e.n_layers]) |*lw| if (lw.linear) {
+                    _ = try e.batch_k.gdnSet(lw.heads);
+                    if (!lw.heads.eql(seq.heads)) return error.DraftHeads;
+                };
+                if (n == roll.lanes_max or rows + keep > s.cap) {
+                    try o.replayLanes(s, qs[0..n], wd[0..n], ks[0..n]);
+                    n = 0;
+                    rows = 0;
+                }
+                qs[n] = seq;
+                wd[n] = d;
+                ks[n] = keep;
+                n += 1;
+                rows += keep;
+            }
+            if (n > 0) try o.replayLanes(s, qs[0..n], wd[0..n], ks[0..n]);
+        }
+
+        /// rollback's bookkeeping for each lane, then their replays (together when the lanes kernels take them).
+        fn replayLanes(o: Self, s: *parts.Scratch, seqs: []const *prompt.Seq, ds: []const *Draft, keeps: []const usize) !void {
+            for (seqs, ds, keeps) |seq, d, keep| {
+                seq.fed = d.fed0 + keep;
+                var hist = d.history;
+                for (d.ids[0..keep]) |t| hist = .{ hist[1], t };
+                seq.history = hist;
+            }
+            if (!try roll.replayMany(o.e, s, seqs, ds, keeps)) {
+                for (seqs, ds, keeps) |seq, d, keep| try roll.replayEager(o.e, s, seq, d, keep);
+            }
+            for (ds, keeps) |d, keep| {
+                d.rows = keep;
+                d.open = false;
             }
         }
 
@@ -387,6 +460,7 @@ pub fn Ops(comptime Tri: type) type {
         pub fn flushLate(o: Self, seq: *prompt.Seq, d: *Draft) !void {
             if (d.log == null or d.pending == 0) return;
             if (d.open) return error.CannotRewind;
+            try o.e.joinRollback();
             const st = o.stream();
             try o.lateCtl(d);
             var li: usize = 0;
@@ -418,7 +492,6 @@ pub fn Ops(comptime Tri: type) type {
         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
         pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
-            o.e.round_graph.clear();
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
             if (keep == d.rows) return d.settle(seq);
             if (!d.open) return error.CannotRewind;
@@ -450,72 +523,8 @@ pub fn Ops(comptime Tri: type) type {
     };
 }
 
-test "a grouped head's lane carries its draft's page table" {
-    var d: Draft = undefined;
-    d.pg = .{ .pt = 0x7000, .ps = 4096, .ptok = 256 };
-    d.len = 300;
-    d.cap = 1024;
-    const l = headLane(&d, 3, 0);
-    try std.testing.expectEqual(d.pg, l.seq.pg);
-    try std.testing.expectEqual(@as(usize, 300), l.pos);
-    try std.testing.expectEqual(@as(usize, 3), l.rows);
-}
-
-test "graph tail: a rank keeps eager copies and its draw's row best with the switch on" {
-    const f = @import("cuda_mtp_nonfinite_fixture.zig");
-    const D = f.Device;
-    const Scratch = struct { ple_nrow: u64 };
-    const Engine = struct {
-        stream: *const cuda.Stream,
-        batch_s: ?*const Scratch,
-        collective: ?*const anyopaque = @ptrFromInt(0x10),
-        fn forward(e: *@This(), comptime Tri: type, _: Tri, _: *prompt.Seq, _: []const u32, hooks: batch.Hooks) !void {
-            if (hooks.tail) |tail| try tail.first(e.stream.*);
-            D.note(.pass);
-            if (hooks.tail) |tail| try tail.last(e.stream.*, e.batch_s.?.ple_nrow);
-        }
-    };
-    const Rig = struct {
-        e: *Engine,
-        h: *mtp.Head,
-        tri: struct {} = .{},
-        fn stream(r: @This()) cuda.Stream {
-            return r.e.stream.*;
-        }
-    };
-    const env = @import("sys").env;
-    _ = env.setenv("TF_FLASHNEXT_GRAPH_TAIL", "1", 1);
-    defer _ = env.unsetenv("TF_FLASHNEXT_GRAPH_TAIL");
-    var driver = D.driver();
-    defer cuda.download_stage.closeDriver(&driver);
-    var h = try f.head(&driver);
-    defer h.artifact.deinit();
-    const host = try std.testing.allocator.alloc(u16, vocab);
-    defer std.testing.allocator.free(host);
-    var d = f.draft(&driver, host);
-    d.saved = .{ .d = &driver, .ptr = 0x5000, .len = 0 };
-    d.layout.tail_at = 0x40;
-    d.layout.nrow_at = 0x80;
-    d.best_ahead = true;
-    var seq: prompt.Seq = undefined;
-    seq.tail = .{ .d = &driver, .ptr = 0x6000, .len = 0 };
-    const st: cuda.Stream = .{ .d = &driver, .handle = null };
-    const scratch: Scratch = .{ .ple_nrow = 0x8800 };
-    var e: Engine = .{ .stream = &st, .batch_s = &scratch };
-    // A valid recording head makes the defective rank branch observable instead of dereferencing undefined memory.
-    const o: Rig = .{ .e = &e, .h = &h };
-    try verifyTail(o, &seq, &d, &.{1}, .{ .logits = .all }, true);
-    try std.testing.expect(!d.best_ahead and !d.best_queued);
-    try std.testing.expectEqual(@as(usize, 0), D.best_calls);
-    try std.testing.expectEqualSlices(D.Event, &.{ .copy, .pass, .copy }, D.events[0..D.events_n]);
-    try std.testing.expectEqualSlices(u64, &.{ 0x6000, 0x8800 }, D.copy_src[0..2]);
-    D.best = f.reduction(3.5, 4, 7);
-    var out: [1]u32 = undefined;
-    try draw.draws(&h, st, std.testing.allocator, &d, null, &.{}, &out);
-    try std.testing.expectEqual(@as(u32, 7), out[0]);
-    try std.testing.expect(!d.best_queued);
-    try std.testing.expectEqual(@as(usize, 1), D.best_calls);
-    try std.testing.expectEqualSlices(D.Event, &.{ .copy, .pass, .copy, .best, .wait, .read_best }, D.events[0..D.events_n]);
+test {
+    _ = @import("cuda_mtp_tail.zig");
 }
 
 /// One shared head loop over its operator boundary: forward work, reductions, guarded picks and stop policy.

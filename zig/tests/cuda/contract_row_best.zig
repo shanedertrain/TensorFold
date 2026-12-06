@@ -43,7 +43,7 @@ pub const Best = struct {
     }
 
     pub fn prepare(self: *Best, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        if (!ref.admits(shape)) return false;
+        if (!ref.admits(shape) or (self.kind != .whole and shape.rows > 256)) return false;
         self.rig.reset();
         const a = self.rig.gpu.gpa;
         a.free(self.bits);
@@ -54,10 +54,7 @@ pub const Best = struct {
         self.input = try self.rig.input(std.mem.sliceAsBytes(self.bits));
         self.output = try self.rig.output(self.count() * 4);
         self.probe = try self.rig.scratch(16);
-        if (self.kind != .whole) {
-            self.scratch = try self.rig.scratch(shape.rows * (32 * 12 + 4));
-            self.base = try self.rig.scratch(self.count() * 4);
-        }
+        if (self.kind != .whole) self.base = try self.rig.scratch(self.count() * 4);
         return true;
     }
 
@@ -74,23 +71,13 @@ pub const Best = struct {
     fn launchSplit(self: *Best, v: usize) !void {
         const fns = self.split.?;
         const rows = self.shape.rows;
-        const sums = self.scratch + rows * 32 * 8;
-        const cfg: cuda.launch.Config = .{ .grid = .{ .x = @intCast(rows), .y = 32 }, .block = .{ .x = 32 } };
-        var first: cuda.Args = .{};
-        first.add(self.input);
-        first.add(@as(c_int, @intCast(v)));
-        first.add(@as(c_longlong, @intCast(self.shape.k + 17)));
-        first.add(self.scratch);
-        try cuda.launch.launch(fns[0], cfg, self.rig.s, &first);
-        var second: cuda.Args = .{};
-        second.add(self.input);
-        second.add(@as(c_int, @intCast(v)));
-        second.add(@as(c_longlong, @intCast(self.shape.k + 17)));
-        second.add(self.scratch);
-        second.add(sums);
-        second.add(sums + rows * 32 * 4);
-        second.add(self.output);
-        try cuda.launch.launch(fns[1], cfg, self.rig.s, &second);
+        var args: cuda.Args = .{};
+        args.add(self.input);
+        args.add(@as(c_int, @intCast(v)));
+        args.add(@as(c_longlong, @intCast(self.shape.k + 17)));
+        args.add(self.output);
+        try cuda.launch.launch(fns[0], .{ .grid = .{ .x = @intCast(rows), .y = 16 }, .block = .{ .x = 256 } }, self.rig.s, &args);
+        try cuda.launch.launch(fns[1], .{ .grid = .{ .x = @intCast(rows), .y = 16 }, .block = .{ .x = 64 } }, self.rig.s, &args);
         try self.rig.s.synchronize();
     }
 

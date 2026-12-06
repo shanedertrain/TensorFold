@@ -54,6 +54,10 @@ fn refuseTfq3SsdExperts(io: Io, model_dir: []const u8, ssd_experts: ?u64) !void 
 pub fn loadConfigured(gpa: Allocator, io: std.Io, model_dir: []const u8, dump_dir: ?[]const u8, speed_up: ?[]const u8, window: fz.WindowSettings) !*Engine {
     try @import("env_validate.zig").startup();
     try window.validate(speed_up != null or platform.c.getenv("TF_FLASHNEXT_TP") != null);
+    if (try @import("fitq_engine_load.zig").present(io, model_dir)) { // a FITQ folder (model.fitq): no MLX packs
+        if (speed_up != null or dump_dir != null) return error.FitqOneMacCheckedIn;
+        return @import("fitq_engine_load.zig").load(gpa, io, model_dir, window);
+    }
     try load_admission.check(gpa, io, model_dir);
     try refuseTfq3SsdExperts(io, model_dir, window.ssd_experts);
     var selected = window;
@@ -133,6 +137,9 @@ pub fn loadConfigured(gpa: Allocator, io: std.Io, model_dir: []const u8, dump_di
     e.identity_hash = 0;
     e.tree = null;
     e.gate = null;
+    e.penalties = null;
+    e.df = null;
+    e.df_live = false;
     e.arena_state = std.heap.ArenaAllocator.init(gpa);
     errdefer e.arena_state.deinit();
     const arena = e.arena_state.allocator();

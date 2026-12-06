@@ -61,6 +61,7 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
 
 pub fn build(b: *std.Build) void {
     @import("zig/build/fixed_cpu.zig").apply(b); // first: everything below compiles for the host it sets
+    defer @import("zig/build/host_test_mode.zig").apply(b); // last (defers run in reverse): sees every test step
     @import("zig/build/test_allocator.zig").checks(b);
     // -Dgpu: one server for one GPU, nothing else (zig/build/product.zig)
     if (@import("zig/build/product.zig").requested(b)) |gpu| {
@@ -95,6 +96,8 @@ pub fn build(b: *std.Build) void {
     const slide_test_hooks = b.option(bool, "slide-test-hooks", "Living Weights test hooks, such as TF_SLIDE_FORGET_FAIL (never in a release)") orelse false;
     if (slide_test_hooks and release_version != null) @panic("-Dslide-test-hooks is for test builds: a -Dversion release never carries it");
     build_options.addOption(bool, "slide_test_hooks", slide_test_hooks);
+    // the source commit a build reports; null when not passed via -Dcommit
+    build_options.addOption(?[]const u8, "commit", b.option([]const u8, "commit", "Source commit the build reports, e.g. git rev-parse HEAD"));
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)") orelse .fast;
     // Nemotron's draft vocabulary (zig/src/families/nemotron/draft_ids.txt), for every backend
     const ids_files = b.addWriteFiles();
@@ -104,6 +107,9 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/nemotron_decode_host.zig").steps(b);
     @import("zig/build/draft_parity.zig").steps(b);
     @import("zig/build/gguf_host.zig").steps(b, test_step);
+    const cuda_options = @import("zig/build/options.zig").cuda(b);
+    @import("zig/build/fitq.zig").steps(b, target, optimize, cuda_options.strip, test_step);
+    @import("zig/build/mac_fitq_place.zig").steps(b, target, cuda_options.strip, test_step);
     @import("zig/build/glm_ocr.zig").hostTests(b, test_step);
     @import("zig/build/dots_mocr.zig").hostTests(b, test_step);
     server_build.webHostTests(b, test_step);
@@ -156,8 +162,6 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/digest.zig").steps(b, test_step, draft_ids, build_options);
     @import("zig/build/flashnext_budget.zig").steps(b, test_step);
     @import("zig/build/flashnext_batch_host.zig").tests(b, test_step);
-    @import("zig/build/lfm3_host.zig").steps(b, test_step);
-    @import("zig/build/qwen3_asr_host.zig").steps(b, test_step);
     if (b.graph.host.result.os.tag == .macos) {
         const budget_mods = metalEngineModules(b, b.graph.host, .Debug, draft_ids);
         // native/inkling2.zig, reached through tensorfold, reads engine_api: one module the hosts below share
@@ -214,14 +218,15 @@ pub fn build(b: *std.Build) void {
     // the dashboard page is text, so its test runs on every OS and Linux CI sees it (it ran only in the macOS suite)
     const dashboard = b.createModule(.{ .root_source_file = b.path("zig/src/server/dashboard_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dashboard })).step);
-    // the backend options are declared for every target, so one build script may pass the same flags on every OS
-    const cuda_options = @import("zig/build/options.zig").cuda(b);
+    // the backend options are declared at the top for every target so fitq and CUDA steps share them
     // their selftests read checkpoints through mmap, which Windows lacks
     if (target.result.os.tag != .windows) {
         @import("zig/build/h3_image_decoder_cuda.zig").steps(b, target, optimize, cuda_options, test_step);
         @import("zig/build/h3_image_prompt_cuda.zig").steps(b, target, optimize, cuda_options, test_step);
     }
     const tp_options = @import("zig/build/options.zig").tp(b);
+    @import("zig/build/lfm3_host.zig").steps(b, target, cuda_options.strip, test_step);
+    @import("zig/build/qwen3_asr_host.zig").steps(b, cuda_options.strip, test_step);
     switch (target.result.os.tag) {
         .macos => metalTargets(b, target, optimize, draft_ids, build_options, test_step),
         .linux, .windows => cuda_build.targets(b, target, optimize, draft_ids, build_options, cuda_options),
@@ -250,7 +255,7 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/sessions.zig").add(b, test_step);
     @import("zig/build/device.zig").steps(b, test_step);
     @import("zig/build/sessions_writes.zig").steps(b);
-    @import("zig/build/tp.zig").add(b, target, optimize, test_step, tp_options);
+    @import("zig/build/tp.zig").add(b, target, optimize, cuda_options.strip, test_step, tp_options);
     @import("zig/build/tp_check.zig").add(b, target, test_step);
     @import("zig/build/gradient_host.zig").add(b);
     @import("zig/build/glm_pdl_scan.zig").add(b);
@@ -332,6 +337,7 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/host_ci.zig").steps(b);
     @import("zig/build/test_reads.zig").wire(b); // tests declare the files they read
     @import("zig/build/test_allocator.zig").wire(b);
+    @import("zig/build/strip_check.zig").wire(b, target, cuda_options.strip);
     @import("zig/build/env_graph.zig").write(b); // last: every step and import is wired
 }
 

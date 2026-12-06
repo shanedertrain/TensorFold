@@ -140,6 +140,8 @@ pub const Engine = struct {
     gpu_slots: [2 * MAXR]Slot,
     tsel: GSelect,
     msel: GSelect,
+    df: ?*@import("dflash2.zig").Drafter = null, // --drafter: DFlash2 drafts a reply's rounds in place of the MTP head
+    df_live: bool = false, // this reply's prompt filled the drafter's context: its rounds draft with it
 
     /// Load `model_dir` from a dump directory, or from the checked-in kernels when `dump_dir` is null.
     pub fn load(gpa: Allocator, io: std.Io, model_dir: []const u8, dump_dir: ?[]const u8) !*Engine {
@@ -283,6 +285,7 @@ pub const Engine = struct {
         if (e.penalties) |*p| p.deinit(gpa);
         if (e.r.gx) |g| g.logCounts();
         e.r.deinit();
+        if (e.df) |d| d.deinit();
         e.r.device.deinit();
         e.arena_state.deinit();
         gpa.destroy(e);
@@ -296,4 +299,8 @@ test "load sets no DeltaNet state view before rounds() points them at the round 
     const at = std.mem.indexOf(u8, src, "pub fn loadConfigured(").?;
     const body = src[at..std.mem.indexOfPos(u8, src, at, "try e.rounds();").?];
     try std.testing.expect(std.mem.indexOf(u8, body, ".cs[") == null and std.mem.indexOf(u8, body, ".so[") == null);
+}
+
+test {
+    _ = @import("dflash2_fitq_test.zig");
 }

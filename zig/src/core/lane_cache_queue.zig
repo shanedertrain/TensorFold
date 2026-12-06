@@ -147,6 +147,31 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
     if (job.marks.len == 0 or at >= job.marks[job.marks.len - 1]) job.cache_promise = .{};
 }
 
+/// Keeps a finished reply's state at `at` (Reuse.end) keyed by prompt cache key and committed reply.
+pub fn keepEnd(h: *LaneHost, job: *Job, s: *const @import("lanes").Stream, at: u32) void {
+    const store = h.cache orelse return;
+    const context = s.context.items;
+    const prompt = s.prompt_len;
+    if (at <= prompt or @as(usize, at) + store.rules.lookahead > context.len) return;
+    const key = job.cacheKey();
+    if (key.len != prompt) return;
+    // image prompts key by their image cache key, matching lookups and marks
+    const own = job.key.len == 0 and job.request.cache_key.len == 0;
+    const keyed = if (own) context else h.gpa.dupe(u32, context) catch return;
+    defer if (!own) h.gpa.free(keyed);
+    if (!own) @memcpy(keyed[0..prompt], key);
+    var snapshot = Snapshot.init(h, job, null) catch {
+        store.counts.failed += 1;
+        pc.note("keeping {d} tokens failed (OutOfMemory); queue protection could not be copied", .{at});
+        return;
+    };
+    defer snapshot.entries.deinit(h.gpa);
+    const before = store.reservation_guard;
+    store.reservation_guard = snapshot.guard();
+    defer store.reservation_guard = before;
+    _ = store.keepBornFrame(keyed, job.request.bornLen(), at, @constCast(s), job.request.chunks, h.spans(job.request), job.request.images, job.frame);
+}
+
 fn extends(current: *const Job, job: *const Job, e: *const pc.Entry) bool {
     const r = job.request;
     if (e.salt != r.cacheSalt()) return false;

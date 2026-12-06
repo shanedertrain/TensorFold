@@ -44,9 +44,16 @@ test "serve drafter: local cache hits pair, misses and unreadable configs stay p
     var env: std.process.Environ.Map = .init(a);
     try env.put("HF_HUB_CACHE", try std.fs.path.join(a, &.{ root, "cache" }));
     var problem: []const u8 = "";
+    log.Test.sink = .{ .ctx = undefined, .call = Fake.capture };
+    Fake.lines = 0;
     const absent = (try drafter.select(a, io, &env, target, null, false, "cuda", &problem)).?;
+    log.Test.sink = null;
     try t.expect(absent.dir == null and absent.name == null and !absent.automatic);
     try t.expectEqualStrings("", problem);
+    // the known drafter missing from the cache is named once, with why, and the target drafts with its own head
+    try t.expectEqual(@as(u32, 1), Fake.lines);
+    try t.expect(std.mem.startsWith(u8, Fake.line[0..Fake.line_len], "[tensorfold] drafter " ++ repo ++ " not used (" ++ repo ++ " is not in the Hugging Face cache"));
+    try t.expect(std.mem.endsWith(u8, Fake.line[0..Fake.line_len], "): drafting with the model's own head, if it has one\n"));
     try tmp.dir.createDirPath(io, cache_repo ++ "/refs");
     try tmp.dir.createDirPath(io, cache_repo ++ "/snapshots/" ++ revision);
     try tmp.dir.writeFile(io, .{ .sub_path = cache_repo ++ "/refs/main", .data = revision ++ "\n" });
@@ -64,10 +71,19 @@ test "serve drafter: local cache hits pair, misses and unreadable configs stay p
         const none = (try drafter.select(a, io, &env, try std.fs.path.join(a, &.{ root, sub }), null, false, "cuda", &problem)).?;
         try t.expect(none.dir == null and !none.automatic);
     }
-    for ([_]bool{ false, true }) |no_drafts| {
-        const off = (try drafter.select(a, io, &env, target, "none", no_drafts, "cuda", &problem)).?;
-        try t.expect(off.dir == null and off.name == null and !off.automatic);
-    }
+    for ([_]bool{ false, true }) |no_drafts| for ([_][]const u8{ "none", "mtp" }) |own| {
+        const off = (try drafter.select(a, io, &env, target, own, no_drafts, "cuda", &problem)).?;
+        try t.expect(off.dir == null and off.name == null and !off.automatic and !off.no_drafts);
+    };
+    const nothing = (try drafter.select(a, io, &env, target, "off", false, "cuda", &problem)).?;
+    try t.expect(nothing.dir == null and nothing.no_drafts);
+    const named = (try drafter.select(a, io, &env, target, "dflash2", false, "cuda", &problem)).?;
+    try t.expect(!named.automatic);
+    try t.expectEqualStrings(repo, named.name.?);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "cache", "models--z-lab--Qwen3.8-27B-DFlash2", "snapshots", revision }), named.dir.?);
+    try t.expect((try drafter.select(a, io, &env, try std.fs.path.join(a, &.{ root, "plain" }), "dflash2", false, "cuda", &problem)) == null);
+    try t.expect(std.mem.indexOf(u8, problem, "no DFlash2 drafter is known") != null);
+    problem = "";
     try t.expect((try drafter.select(a, io, &env, target, null, true, "cuda", &problem)).?.dir == null);
     try t.expect((try drafter.select(a, io, &env, target, null, false, "rocm", &problem)).?.dir == null);
     try tmp.dir.createDirPath(io, "override");
@@ -91,7 +107,7 @@ const Fake = struct {
     const Mode = enum { opens, refuses, fails };
     var calls: u32 = 0;
     var lines: u32 = 0;
-    var line: [256]u8 = undefined;
+    var line: [512]u8 = undefined;
     var line_len: usize = 0;
 
     /// 9 with a drafter in `mode`'s way, 7 without one; a refusal says why in `problem`.

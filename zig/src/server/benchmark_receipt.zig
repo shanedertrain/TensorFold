@@ -49,7 +49,7 @@ pub const Settings = struct {
     /// The loaded server attests this count; a missing manifest stays unranked even for a managed run.
     rank_count: ?u8 = null,
     group: ?Value = null,
-    /// The cache format the run used (bf16 or fp8); null for an attached run, whose own format is not known.
+    /// The cache format the run used (bf16, fp8 or int8); null for an attached run, whose own format is not known.
     kv_cache: ?[]const u8 = null,
 };
 

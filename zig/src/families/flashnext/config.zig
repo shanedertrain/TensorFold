@@ -54,7 +54,8 @@ pub const Config = struct {
     mrope_section: [3]usize,
     eos: [16]u32 = @splat(0),
     eos_count: usize = 0,
-    global_affine: affine.Spec,
+    /// The MLX affine width; null for a FITQ folder's config (no quantization block): a reader that needs it refuses.
+    global_affine: ?affine.Spec,
     /// A widths.Widths set by a tensor reader; widths.quantization reads it, so this file imports no core.
     widths: ?*const anyopaque = null,
 
@@ -185,11 +186,12 @@ fn spec(o: std.json.ObjectMap, default_bits: ?usize) !affine.Spec {
     return affine.Spec.init(bits, try optional(o, "group_size", 64));
 }
 
-fn quantBlock(root: std.json.ObjectMap, text: std.json.ObjectMap) !std.json.ObjectMap {
+/// The MLX affine block, or null: a FITQ folder carries the source's unquantized config (its widths are in the file).
+fn quantBlock(root: std.json.ObjectMap, text: std.json.ObjectMap) ?std.json.ObjectMap {
     for ([_]std.json.ObjectMap{ root, text }) |source| for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
         if (source.get(key)) |v| if (v == .object and v.object.count() > 0) return v.object;
     };
-    return error.MissingAffineConfig;
+    return null;
 }
 
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
@@ -199,7 +201,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     const text = if (root.get("text_config")) |v| if (v == .object and v.object.count() > 0) v.object else root else root;
     const tag = root.get("model_type") orelse text.get("model_type") orelse return error.MissingFlashField;
     if (tag != .string or !std.mem.eql(u8, tag.string, "qwen4_exp")) return error.NotFlashNext;
-    const quant = try quantBlock(root, text);
+    const quant_block = quantBlock(root, text);
+    const quant = quant_block orelse std.json.ObjectMap.empty;
     if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
     // `--context` sets Metal's YaRN factor, never the config
@@ -255,7 +258,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         .mtp = try mtpConfig(text),
         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
         .mrope_section = .{ 11, 11, 10 },
-        .global_affine = try spec(quant, null),
+        .global_affine = if (quant_block) |q| try spec(q, null) else null,
     };
     if (c.layers > max_layers or c.heads % c.kv_heads != 0 or c.value_heads % c.key_heads != 0 or c.topk > c.experts) return error.InvalidFlashShape;
     if (c.conv < 2 or c.hc_count == 0 or c.hc_lowrank == 0 or c.index_ratio == 0 or c.index_heads == 0 or c.index_kv_heads == 0 or c.index_heads % c.index_kv_heads != 0 or c.index_dim == 0 or c.index_budget == 0 or c.index_budget % c.index_ratio != 0) return error.InvalidFlashShape;

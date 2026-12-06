@@ -241,5 +241,5 @@ pub fn fill(l: anytype, ck: *core.Checkpoint, c: *const config.Config, p: plan_.
         const lp = c.text.loop.?;
         if (i >= lp.core_start and i < lp.core_end) try controllers(l, ck, &c.text, i, lp.gate_rank, &layer.controllers);
     }
-    if (ck.unused() != 0) return error.UnusedCheckpointTensor;
+    if (ck.records == null and ck.unused() != 0) return error.UnusedCheckpointTensor;
 }

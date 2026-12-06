@@ -33,11 +33,7 @@ pub fn Piece(comptime O: type, comptime P: type) type {
             const m = r.m;
             pp.pending = null;
             // the embedding branch: the token's row (stream 0 of the four copies), normed, fc_embedding
-            if (ee.table.dense) {
-                try t.embedDense(ps.ids, ee.table.w.ptr, ps.ple_keys, dims, streams, m);
-            } else {
-                try t.embed(ps.ids, ee.table.w.ptr, ee.table.s.ptr, ee.table.b.ptr, ps.ple_keys, dims, streams, m);
-            }
+            try t.embedRows(ee.table.view(), ps.ids, ps.ple_keys, dims, streams, m);
             try @import("cuda_media.zig").injectNext(r.d.media, ee.stream.*, ps.ple_keys, r.d.len, m);
             try t.rmsnorm(ps.ple_keys, hh.norm_e.ptr, ps.mixed, ps.xsm, eps, wide, m, dims, dims);
             const esk = try pp.lane(ps.mixed, ps.xsm, hh.fc_e, ps.dummy, ps.part, m, fc_sk);
@@ -102,11 +98,7 @@ pub fn Group(comptime O: type, comptime P: type, comptime G: type) type {
             const hh = r.o.h;
             const tot = r.total;
             pp.pending = null;
-            if (ee.table.dense) {
-                try t.embedDense(ps.ids, ee.table.w.ptr, ps.ple_keys, dims, streams, tot);
-            } else {
-                try t.embed(ps.ids, ee.table.w.ptr, ee.table.s.ptr, ee.table.b.ptr, ps.ple_keys, dims, streams, tot);
-            }
+            try t.embedRows(ee.table.view(), ps.ids, ps.ple_keys, dims, streams, tot);
             try t.rmsnorm(ps.ple_keys, hh.norm_e.ptr, ps.mixed, ps.xsm, eps, wide, tot, dims, dims);
             const esk = try pp.lane(ps.mixed, ps.xsm, hh.fc_e, ps.dummy, ps.part, tot, fc_sk);
             try pp.sumSlices(ps.part, ps.branch, true, tot * dims, esk);
@@ -143,7 +135,8 @@ pub fn Group(comptime O: type, comptime P: type, comptime G: type) type {
             const lanes_n = r.group.ds.len;
             try pp.readout(hh.mixer, 0, lanes_n);
             const n_ids = hh.ids.len;
-            _ = try pp.lane(ps.mixed, ps.xsm, hh.draft, ps.head_local, ps.dummy, lanes_n, 1);
+            // a FITQ head is the trunk's planned call (Head.project); every other one through the lane as before
+            if (hh.draft.fitq != null) try hh.project(pp, ps.mixed, ps.xsm, ps.head_local, lanes_n) else _ = try pp.lane(ps.mixed, ps.xsm, hh.draft, ps.head_local, ps.dummy, lanes_n, 1);
             for (r.group.ds, 0..) |d, i| try pp.copy(d.dlogits.ptr, ps.head_local + i * n_ids * 2, n_ids * 2);
         }
     };

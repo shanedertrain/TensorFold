@@ -93,7 +93,7 @@ pub fn chunk(b: anytype, stream: *lanes.Stream, i: usize, at: u32, n: u32) !void
     };
     for (ps[0..call.parts], 0..) |p, k| {
         const span = try fill.piece(at, n, call.parts, k, prompt.len);
-        try p.mtpKeys(&s.m, span.start, prompt[span.start + 1 ..][0..span.head_rows], p.last);
+        if (s.m.hasMtp()) try p.mtpKeys(&s.m, span.start, prompt[span.start + 1 ..][0..span.head_rows], p.last);
         if (span.final) Session.copy(p.last.at((span.rows - 1) * fz.WIDE * 2), s.last, fz.WIDE * 2);
     }
 }

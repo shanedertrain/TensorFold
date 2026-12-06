@@ -37,7 +37,10 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
             r.self.stream = r.stream;
             r.self.ranks = null;
             r.self.head = &r.head;
+            r.self.dflash = null;
             r.self.lanes = .empty;
+            r.self.parked = null;
+            r.self.reply_copy = false;
             r.self.parts = .{};
             r.self.kv = .{};
         }

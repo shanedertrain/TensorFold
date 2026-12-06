@@ -41,7 +41,7 @@ pub fn spans(comptime Tri: type, p: *batch.Pass(Tri), ids: []const u32, list: []
         try p.m.ngram.rows(&hist, ids[sp.at..][0..sp.rows], emb[sp.at * dims ..][0 .. sp.rows * dims], xs[sp.at * (dims / 32) ..][0 .. sp.rows * (dims / 32)]);
     }
     try p.stage(ids);
-    try p.tri.embed(base.ids, p.m.table_w, p.m.table_s, p.m.table_b, base.h, dims, streams, n);
+    try p.tri.embedRows(p.m.table, base.ids, base.h, dims, streams, n);
     const zero = struct {
         fn f(pp: *batch.Pass(Tri), ptr: u64, words: usize) !void {
             const dr = pp.stream.d;

@@ -11,10 +11,10 @@ pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize,
     var store = try wt.Store.open(a, io, dir);
     defer store.deinit();
     const split = try dense_split.applies(&store, world);
-    const wm = store.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
+    const wm = try store.weightMap();
     var files: std.StringHashMapUnmanaged(void) = .empty;
     defer files.deinit(a);
-    var wi = wm.object.iterator();
+    var wi = wm.iterator();
     while (wi.next()) |item| try files.put(a, item.value_ptr.string, {});
     var total: u64 = 0;
     var fi = files.keyIterator();

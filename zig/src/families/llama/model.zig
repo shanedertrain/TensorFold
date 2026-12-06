@@ -5,9 +5,13 @@ const ks = @import("kernel_sources");
 const cfg = @import("config.zig");
 const ck = @import("../../core/checkpoint_metal.zig");
 const shards = @import("../../core/checkpoint.zig");
+const core_fitq = @import("../../core/fitq.zig");
 const frags = @import("../../core/frags.zig");
 const weights = @import("weights.zig");
+const fitq_w = @import("fitq_weights.zig");
 const contracts = @import("contracts.zig");
+const dflash2_cfg = @import("dflash2_config.zig");
+const dflash2_w = @import("metal_dflash2_weights.zig");
 
 pub const glue_names = [_][:0]const u8{ "ll_embed", "ll_norm", "ll_add", "ll_add_norm", "ll_prep", "ll_silu_gu", "ll_decode_vec", "ll_merge_vec", "ll_argmax", "ll_matvec_1", "ll_matvec_2", "ll_matvec_4", "ll_matvec_8", "ll_matvec_16", "ll_matvec_32", "ll_q4_matvec_1", "ll_q4_matvec_2", "ll_q4_matvec_4", "ll_q4_matvec_8", "ll_q4_matvec_16", "ll_q4_matvec_32", "ll_q4_dequant" };
 pub const Glue = enum { embed, norm, add, add_norm, prep, silu_gu, decode_vec, merge_vec, argmax, matvec_1, matvec_2, matvec_4, matvec_8, matvec_16, matvec_32, q4_matvec_1, q4_matvec_2, q4_matvec_4, q4_matvec_8, q4_matvec_16, q4_matvec_32, q4_dequant };
@@ -32,14 +36,42 @@ pub const Model = struct {
     shared_queue: bool,
     /// Qwen3 embeddings alone normalize each projected Q and K head before RoPE.
     head_norm: ?mtl.Pipeline = null,
+    /// Optional FITQ 1.0 weight/pipeline state when loaded from model.fitq.
+    fitq: ?*fitq_w.State = null,
+    /// Non-null when `loadOn` auto-detected a DFlash2DraftModel drafter checkpoint instead of an autoregressive Llama.
+    dflash2: ?*dflash2_w.Loaded = null,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
         return loadOn(gpa, io, dir, null);
     }
 
-    /// As `load`, on `queue` when given (the model then never releases it).
+    /// As `load`, on `queue` when given (the model then never releases it); auto-detects DFlash2DraftModel drafters.
     pub fn loadOn(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, queue: ?mtl.Queue) !*Model {
+        if (queue != null and (dflash2_cfg.isDFlash2(gpa, io, dir) catch false)) {
+            return loadDFlash2(gpa, io, dir, queue.?);
+        }
         return loadPrepared(gpa, io, dir, try cfg.Config.read(gpa, io, dir), queue, weights.load);
+    }
+
+    fn loadDFlash2(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, queue: mtl.Queue) !*Model {
+        const dc = try dflash2_cfg.Config.read(gpa, io, dir);
+        const m = try gpa.create(Model);
+        errdefer gpa.destroy(m);
+        m.* = undefined;
+        m.gpa = gpa;
+        m.config = dc.asLlamaConfig();
+        m.device = try mtl.Device.init();
+        errdefer m.device.deinit();
+        m.shared_queue = true;
+        m.queue = queue;
+        m.checkpoint = ck.Checkpoint.init(gpa);
+        m.head_norm = null;
+        m.fitq = null;
+        const loaded = try gpa.create(dflash2_w.Loaded);
+        errdefer gpa.destroy(loaded);
+        loaded.* = try dflash2_w.load(gpa, io, m.device, dir, dc);
+        m.dflash2 = loaded;
+        return m;
     }
 
     /// The same dense forward, with a family-validated geometry and checkpoint reader.
@@ -51,6 +83,7 @@ pub const Model = struct {
         m.gpa = gpa;
         m.config = config;
         m.head_norm = null;
+        m.fitq = null;
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         // prompt chunks' GEMM and attention run on Metal 4 tensor units: an M5 or later
@@ -60,11 +93,20 @@ pub const Model = struct {
         errdefer if (!m.shared_queue) m.queue.deinit();
         m.checkpoint = ck.Checkpoint.init(gpa);
         errdefer m.checkpoint.deinit();
-        const files = try shards.shardFiles(gpa, io, dir);
-        defer shards.freeShardFiles(gpa, files);
-        for (files) |path| try m.checkpoint.addFile(m.device, path, "");
-        m.weights = try read_weights(gpa, &m.checkpoint, &m.config);
-        errdefer m.weights.deinit(gpa);
+        if (try core_fitq.present(io, dir)) {
+            const loaded = try fitq_w.load(gpa, io, m.device, dir, &m.config);
+            m.weights = loaded.weights;
+            m.fitq = loaded.state;
+        } else {
+            const files = try shards.shardFiles(gpa, io, dir);
+            defer shards.freeShardFiles(gpa, files);
+            for (files) |path| try m.checkpoint.addFile(m.device, path, "");
+            m.weights = try read_weights(gpa, &m.checkpoint, &m.config);
+        }
+        errdefer {
+            if (m.fitq) |f| f.deinit();
+            m.weights.deinit(gpa);
+        }
         {
             const src = try contracts.glueSource(gpa);
             defer gpa.free(src);
@@ -116,13 +158,28 @@ pub const Model = struct {
         return m.glue[@backingInt(g)];
     }
 
+    pub fn residentBytes(m: *const Model) u64 {
+        if (m.dflash2) |df| return df.residentBytes();
+        return m.checkpoint.residentBytes() + if (m.fitq) |f| f.residentBytes() else 0;
+    }
+
     pub fn deinit(m: *Model) void {
+        if (m.dflash2) |df| {
+            df.deinit();
+            m.gpa.destroy(df);
+            m.checkpoint.deinit();
+            if (!m.shared_queue) m.queue.deinit();
+            m.device.deinit();
+            m.gpa.destroy(m);
+            return;
+        }
         if (m.head_norm) |p| p.deinit();
         m.inv.deinit();
         for (m.gemm) |row| for (row) |p| p.deinit();
         m.sample_full.deinit();
         m.prompt_attn.deinit();
         for (m.glue) |p| p.deinit();
+        if (m.fitq) |f| f.deinit();
         m.weights.deinit(m.gpa);
         m.checkpoint.deinit();
         if (!m.shared_queue) m.queue.deinit();

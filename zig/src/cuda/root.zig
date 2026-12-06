@@ -95,10 +95,13 @@ pub const exl3_grouped = @import("exl3_grouped.zig");
 pub const tfq3_format = @import("tfq3_format.zig");
 pub const tfq3 = @import("tfq3.zig");
 pub const tfq4 = @import("tfq4.zig");
+pub const fitq = @import("fitq.zig");
+pub const fitq_dense = @import("fitq_dense.zig");
 
 pub const arena = @import("arena.zig");
 pub const pack = @import("pack.zig");
 pub const graph_cache = @import("graph_cache.zig");
+pub const step_graph = @import("step_graph.zig");
 
 test {
     _ = priority_copies;
@@ -199,6 +202,7 @@ test {
     _ = arena;
     _ = pack;
     _ = graph_cache;
+    _ = step_graph;
     _ = @import("graph_registry.zig");
     _ = @import("graph_cache_regression_test.zig");
     _ = @import("graph_cache_ranks_test.zig");
@@ -208,6 +212,7 @@ test {
     _ = exl3.block.experts;
     _ = exl3.block.lin2;
     _ = exl3.block.x3gm;
+    _ = fitq;
 }
 
 test {

@@ -122,11 +122,10 @@ test "the scratch is sized by the shape: a wider shared expert's three buffers, 
 
 test "the MTP head takes the widths the engine read, so config.json has one reader of the shape" {
     const head = @embedFile("cuda_mtp.zig");
-    try std.testing.expect(std.mem.indexOf(u8, head, "main: engine_widths.Widths,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, head, "widths.mtp(main, moe.shared_width)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "engine_widths.mtp(e.widths, moe.shared_width)") != null);
     try std.testing.expect(std.mem.indexOf(u8, head, "widthsIn") == null);
-    try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_lanes_load.zig"), "Head.init(gpa, io, driver, &own.stream, dir, e.widths)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_mtp_check.zig"), "Head.init(gpa, io, driver, stream, model_dir, e.widths)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_lanes_load.zig"), "Head.init(gpa, driver, &own.stream, own.engine, need_mtp)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_mtp_check.zig"), "Head.init(gpa, driver, stream, e, true)") != null);
     // the standalone engine's reader asks the same selection, so its pocket rule holds there too
     try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_config.zig"), "switch (widthsOf(textOf(parsed.value.object)))") != null);
     try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_prompt.zig"), "widthsIn(gpa, io, e.model_dir)") != null);

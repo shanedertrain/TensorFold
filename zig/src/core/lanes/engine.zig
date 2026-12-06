@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const depth = @import("depth.zig");
+const ctx = @import("ctx_bucket.zig");
 const accept = @import("accept.zig");
 const be = @import("backend.zig");
 const sm = @import("stream.zig");
@@ -54,12 +55,16 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+    runtime_opt: bool = true, // TF_RUNTIME_OPT=0 disables batched open drafting
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+        const raw_opt = @import("sys").environment.rawText("TF_RUNTIME_OPT");
+        const opt_on = if (raw_opt) |r| !std.mem.eql(u8, std.mem.trim(u8, r, " \t\r\n"), "0") else true;
         return .{
             .gpa = gpa,
             .cfg = cfg,
             .backend = backend,
             .clock = clock,
+            .runtime_opt = opt_on,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .rule = .{
                 .gpa = gpa,
@@ -112,6 +117,15 @@ pub const Engine = struct {
     pub const fills = open.fills;
     pub const fillStream = open.fillStream;
     pub const fillStreamCommitted = open.fillStreamCommitted;
+    pub const fillStreamCommittedDeferred = open.fillStreamCommittedDeferred;
+    pub const draftOpened = open.draftOpened;
+    pub const fillStreamsCommitted = open.fillStreamsCommitted;
+    pub const FillResult = open.FillResult;
+
+    /// Whether the backend steps several prompts' chunks in one pass (`fillStreamsCommitted`).
+    pub fn fillsTogether(e: *const Engine) bool {
+        return e.backend.vtable.prefill_steps != null and e.backend.vtable.prefill_step != null;
+    }
     pub const adopt = handover.adopt;
     pub const detach = handover.detach;
     pub const discard = handover.discard;
@@ -205,6 +219,7 @@ pub const Engine = struct {
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
+        const round_ctx = ctx.ofStream(s);
         var plans = [_]Plan{try win.plan(e, s, copied)};
         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
         try win.constrain(e, &plans[0]);
@@ -234,7 +249,9 @@ pub const Engine = struct {
                 const ms = e.clock.elapsedMs(.cost);
                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
+                var observed_who = win.who(s);
+                observed_who.ctx_bucket = round_ctx;
+                try e.rule.observeCost(@intCast(rows - 1), ms, first, observed_who);
                 lone_costs.observe(s, plan.cost_probe_rows, rows, ms);
             }
         }
@@ -252,7 +269,7 @@ pub const Engine = struct {
         if (e.cfg.timed and plan.kind == .head) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
-            try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+            try e.rule.observeOverheadAt(1, round_ctx, rows, ms, s.sampling != null, 0.0);
         }
         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
@@ -362,7 +379,8 @@ pub const Engine = struct {
         }
         const landed = try s.commit(e.gpa, committed.items, committed_rows);
         const got = committed.items[0..landed];
-        if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+        // a finished reply keeps rows its landed tokens came from; the last end token is never fed
+        if (s.finished and got.len < path.len) path = path[0..@max(1, got.len)];
         const keep = path.len;
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];

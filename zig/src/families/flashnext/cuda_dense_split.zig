@@ -44,8 +44,9 @@ pub fn heads(store: anytype, world: usize) !Heads {
     return if (try applies(store, world)) .half else .full;
 }
 
+/// applies() of the checkpoint in `dir`; a FITQ folder's split is its own (cuda_fitq_load.Split), never this one.
 pub fn appliesDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize) !bool {
-    if (world != 2) return false;
+    if (world != 2 or try @import("core").fitq.present(io, dir)) return false;
     var store = try wt.Store.open(gpa, io, dir);
     defer store.deinit();
     return applies(&store, world);

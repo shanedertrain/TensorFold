@@ -7,7 +7,9 @@ const ranks = @import("cuda_rank_engine.zig");
 const config = @import("cuda_config.zig");
 const Glue = @import("cuda_glue.zig").Glue;
 const images = @import("cuda_images.zig");
-pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
+const auto_window = @import("cuda_auto_window.zig");
+pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, asked: F.Options) !F.Loaded {
+    var o = asked; // `o.context` becomes the sized window when `auto_streams` asks for one (below)
     try @import("env_validate.zig").startup();
     if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
     // --vision on a checkpoint without a tower refuses by name (core's gate) before a stream or a weight loads
@@ -21,8 +23,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.segments != 1) return error.UnsupportedOption;
     if (o.tp != 1 and o.tp != 2) return error.FlashNextRanksOverTwo;
     if (o.rank >= o.tp) return error.BadRank;
-    // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
-    const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
+    // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 (8192) or --
+    const chunk = try @import("cuda_chunk.zig").soloRowsFor(try prompt.chunkRows(), o.one_stream and o.tp == 1, o.tp == 2 and !o.slide);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
     const checked = try config.read(gpa, io, dir);
     const mode = checked.mode;
@@ -30,14 +32,16 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         std.log.err("flashnext: config.json's num_experts_per_tok is {d}; a captured kernel set routes top-10 only", .{checked.widths.top_k});
         return error.FlashNextWidthsOnCapturedGlue;
     }
-    if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
+    try config.serves(mode, o.tp);
+    if (o.tp != 1 and mode == .affine) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
-    // the decode graph captures each layer's collectives; the dense split adds its own until a later stage qualifies it
-    if (@import("cuda_round_graph.zig").enabled() and try @import("cuda_dense_split.zig").appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
+    // --kv-cache fp8: kv8 rows on whole windows, our glue, one rank; the process's cache format from here on
+    if (o.kv8 and (page_tokens > 0 or try @import("cuda_pages.zig").pageTest() > 0 or o.tp != 1 or o.slide or captured != null)) return error.FlashNextKv8Unsupported;
+    prompt.kv8 = o.kv8;
     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
     const Draft = @import("cuda_mtp_draft.zig").Draft;
     const late_fits = o.tp == 1;
@@ -46,12 +50,13 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const driver: *cuda.Driver = @constCast(ctx.d);
     const own = try gpa.create(Cuda);
     errdefer gpa.destroy(own);
-    own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io };
+    own.* = .{ .gpa = gpa, .context = o.context, .engine = undefined, .glue = undefined, .stream = undefined, .logits = undefined, .device = ctx.device, .io = io, .cuda_ctx = ctx };
     // fixed-size lane buffers reused across streams (cuda_lane_parts.zig; TF_FLASHNEXT_LANE_PARTS=0: allocate each)
     own.parts.on = try @import("sys").environment.read(bool, "TF_FLASHNEXT_LANE_PARTS", true);
     own.stream = try cuda.Stream.init(driver, true);
     errdefer own.stream.deinit();
     own.glue = try Glue.load(driver);
+    own.glue.kv8 = o.kv8;
     errdefer own.glue.deinit();
     // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
     if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
@@ -59,12 +64,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.tp == 2) {
         var id = try ranks.identity(gpa, io, dir, o.context, chunk);
         id.mtp = @intFromBool(o.drafts);
+        id.auto_streams = o.auto_streams;
         if (o.vision) |v| {
             try @import("qwen_vision").media.checkLimits(v);
             id.image_tokens = v.image_tokens;
             id.max_images = v.max_images;
         }
-        own.ranks = try ranks.Session.init(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.rank, id, ranks.linkWait());
+        // NCCL for ModelOpt ranks only: a FITQ file's two-card split exchanges over the engine's mailbox (cuda_tp2)
+        own.ranks = try ranks.Session.init(gpa, io, o.master orelse "127.0.0.1", o.master_port, o.rank, id, ranks.linkWait(), mode != .fitq);
     }
     errdefer if (own.ranks) |r| {
         r.poison();
@@ -75,22 +82,37 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.engine.chunk = chunk;
     if (own.ranks) |r| {
         r.engine = own.engine;
-        own.engine.collective = &r.collective;
-        try r.afterLoad(io, ctx, own.stream);
+        r.parts.on = own.parts.on;
+        if ((own.engine.fitq != null) != (r.collective == null)) return error.FlashNextRanksNeedModelopt;
+        if (r.collective) |*c| own.engine.collective = c else {
+            // a FITQ file split by heads: the direct-write mailbox's exchanges inside the step, no NCCL there
+            const xchg = @import("cuda_tp2_xchg.zig");
+            const x = try xchg.open(gpa, driver, r.link, o.rank, .{});
+            own.engine.tp2 = @import("cuda_tp2.zig").Tp2.create(gpa, driver, x, o.rank) catch |err| {
+                xchg.close(gpa, x);
+                return err;
+            };
+        }
+        // rank 0 decides every graph action of the passes with exchanges in them, rank 1 applies them (cuda_lockstep)
+        own.engine.lockstep = &r.lock;
+        if (r.collective != null) try r.afterLoad(io, ctx, own.stream);
+        if (own.engine.tp2 == null and @import("cuda_round_graph.zig").asked() == true) std.log.info("flashnext: TF_FLASHNEXT_DECODE_GRAPH=1 at --tp 2 over NCCL: no graphs (NCCL polls the host), every pass eager", .{});
     }
     const e = own.engine;
-    if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
     if (o.vision) |limits| {
         if (own.set != null) return error.VisionCapturedSetUnsupported;
-        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
+        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, if (o.kv8) own.glue.f.prep8_media else own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
         own.engine.image_factory = own.vision;
     }
     errdefer if (own.vision) |v| v.deinit();
-    // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
-    _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
-    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
+    // the MTP head unless --no-drafts, before the first reserve: a FITQ engine plans the head's calls with the trunk's;
     if (o.drafts and (o.tp == 1 or o.rank == 0)) {
-        own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
+        const need_mtp = o.drafter == null;
+        if (need_mtp and own.engine.fitq != null and !own.engine.store.has(@import("cuda_fitq_load.zig").mtp_root ++ ".pre_fc_norm_embedding.weight")) {
+            std.log.info("flashnext: FITQ checkpoint omits MTP weights; disabling built-in MTP drafting (pass --drafter to speculate)", .{});
+        } else {
+            own.head = try mtp.Head.init(gpa, driver, &own.stream, own.engine, need_mtp);
+        }
         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
         own.depth = @max(1, @min(mtp.max_chain, drafts));
         const greedy = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS_GREEDY", mtp.default_depth_greedy);
@@ -98,36 +120,101 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.confidence = try @import("sys").environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", mtp.default_confidence);
     }
     errdefer if (own.head) |h| h.deinit();
-    // TF_FLASHNEXT_WINDOW_CHECK=1: the boot self-check measures the copied rows against their one-token steps
-    const check = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_CHECK", false);
-    const runs = check and own.head != null and o.drafts and o.tp == 1;
-    mtp.sizeWindow(runs); // every window buffer from here on, the check's first: the shipped rows unless it runs
-    var proved: ?usize = null;
-    if (runs) {
-        const tri = own.tri();
-        proved = @import("cuda_mtp_check.zig").probeServed(@TypeOf(tri), gpa, driver, &own.stream, tri, own.engine, own.head.?) catch |err| blk: {
-            std.log.warn("flashnext: the window self-check did not run ({s}); copy windows stay at {d} rows", .{ @errorName(err), mtp.base_rows });
-            break :blk null;
+    const window = @min(o.context + mtp.max_rows, prompt.max_tokens);
+    // a lone stream's wider prompt pass (TF_FLASHNEXT_CHUNK_SOLO): its scratch under a cap leaving one stream at the
+    if (o.room != null and o.tp == 1 and !o.slide and e.chunk > e.busy_chunk) {
+        const room = o.room.?;
+        const fit = @import("cuda_solo_fit.zig");
+        const start = e.chunk;
+        const left = room.read(room.ctx) orelse return error.FlashNextRoomUnread;
+        const used = cuda.usage(false);
+        const after: fit.After = .{
+            .seq = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), e.heads) +
+                (if (o.drafter != null) @import("dflash.zig").ring_bytes else 0) + visionBytes(o),
+            .window = window,
+            .heads = e.heads,
+            .draft_n = if (own.head) |h| h.ids.len else null,
+            .dflash = o.drafter != null,
+            .logits = logitsBytes(round_streams),
         };
+        const got = try fit.fit(fit.Trial{ .e = e, .window = window, .context = o.context }, fit.Limits{}, start, e.busy_chunk, used.device + used.host, left, after, @import("cuda_chunk.zig").soloAsked());
+        e.chunk = got.rows;
+        if (got.shrunk) std.log.info("flashnext: a lone stream's prompt passes of {d} rows, not {d}: the wider pass's scratch and one stream at a {d}-token window exceed the {d:.2} GiB left on the card", .{ got.rows, start, window, @as(f64, @floatFromInt(left)) / (1 << 30) });
     }
-    mtp.serveWindow(check, proved);
-    if (mtp.window() > mtp.base_rows) std.log.info("flashnext: serving {d}-row copy windows after the self-check", .{mtp.window()});
-    @import("cuda_prompt_wt.zig").dropPageCache(gpa, io, dir, e.ngram.files.items);
-    const window = @min(o.context + mtp.bufferRows(), prompt.max_tokens);
+    if (o.room != null and o.tp == 2 and !o.slide and e.chunk > e.busy_chunk) {
+        const room = o.room.?;
+        var left = room.read(room.ctx) orelse return error.FlashNextRoomUnread;
+        if (own.ranks) |r| left = try r.room(left);
+        const start = e.chunk;
+        const got = @import("cuda_chunk.zig").tp2SoloFits(left, start, e.busy_chunk, @import("cuda_chunk.zig").soloAsked());
+        if (got != start) {
+            e.chunk = got;
+            std.log.info("flashnext: two-card solo prompt passes kept at {d} rows, not {d}: {d:.2} GiB left on the tighter card is below the 8.00 GiB solo floor", .{ got, start, @as(f64, @floatFromInt(left)) / (1 << 30) });
+        }
+    }
+    if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
+    // --drafter: DFlash2 drafts in place of the head's chains (the head stays loaded: its draws verify the windows); at
+    if (o.drafter) |ddir| {
+        const follower = o.tp == 2 and o.rank == 1;
+        if (own.head == null and !follower) return error.DrafterNeedsDrafts;
+        if (o.tp != 1 and own.engine.tp2 == null) return error.FlashNextDrafterOneRank;
+        if (page_tokens > 0) return error.FlashNextPagesUnsupported; // pool lanes keep the MTP head's cache on pages
+        // a model.fitq drafter loads only against the FITQ target it was written for (SPEC §4.2.4: weights_sha256)
+        const dr = try @import("dflash.zig").Drafter.load(gpa, io, driver, ctx, own.stream, ddir, own.engine.chunk, own.engine.store.target(), &own.engine.store, o.rank);
+        errdefer dr.deinit();
+        // each rank's half of the target's vocabulary heads the drafts; their 16 best a row cross over the mailbox
+        if (own.engine.tp2) |t| try dr.splitVocab(2, o.rank, drafterExchange(t));
+        own.dflash = dr;
+        own.depth = @min(own.depth, @import("dflash.zig").BLOCK - 1);
+        own.depth_greedy = @min(own.depth_greedy, @import("dflash.zig").BLOCK - 1);
+    }
+    errdefer if (own.dflash) |dr| dr.deinit();
+    // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
+    const reserve_rows = @max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0);
+    _ = try own.engine.reserve(reserve_rows);
+    if (own.engine.tp2 != null and @import("cuda_tp2_halves.zig").on(own.engine) and @import("dflash.zig").overlapOptOn()) {
+        _ = try own.engine.reserveHalves(@min(@min(o.context, own.engine.chunk), 3072));
+    }
+    if (!e.store.keep_cache) @import("cuda_prompt_wt.zig").dropPageCache(gpa, io, dir, e.ngram.files.items); // else the draf
     // and an attention block's block scores at the window (64 MiB at 262,144 tokens)
     _ = try own.engine.reserveScores(window, @min(o.context, own.engine.chunk));
     // a shared round's or a shared verify's scores: up to a drafting round's rows (facts' batch_rows)
-    own.logits = try cuda.DeviceBuffer.alloc(driver, @max(round_streams, mtp.round_rows) * prompt.vocabulary * 2);
+    own.logits = try cuda.DeviceBuffer.alloc(driver, logitsBytes(round_streams));
     errdefer own.logits.free();
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
-    const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
-    var stream_bytes = own_seq_bytes;
-    if (own.head) |h| {
-        stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
-    } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
-    if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+    const page_test = try @import("cuda_pages.zig").pageTest();
+    const plan: auto_window.Plan = .{
+        .heads = own.engine.heads,
+        .page_test = page_test,
+        .head = if (own.head) |h| h.ids.len else null,
+        .dflash = own.dflash != null,
+        .tp2_head = o.drafts and o.tp == 2,
+        .chunk = own.engine.chunk,
+        .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 else 0,
+        .image_per_row = if (o.vision != null) 16 else 0,
+    };
+    // contiguous caches without --slide (one rank or two, with or without --vision): each request reserves its own rows
+    const per_request: ?@import("core").kv_pool.PerRequest = if (page_tokens == 0 and page_test == 0 and !o.slide) auto_window.perRequest(plan) else null;
+    // no --context (cuda.zig asks `auto_streams`: --parallel N, or 1): the window is the longest the room holds, up to
+    var fitted: ?usize = null;
+    if (o.auto_streams > 0 and page_tokens == 0 and page_test == 0 and !o.slide) {
+        const room = o.room orelse return error.FlashNextRoomUnread;
+        var left = room.read(room.ctx) orelse return error.FlashNextRoomUnread;
+        if (own.ranks) |r| left = try r.room(left);
+        const streams: usize = if (per_request != null) 1 else o.auto_streams;
+        const w = auto_window.fit(plan, streams, left, o.context) orelse auto_window.step;
+        const gib = @as(f64, @floatFromInt(left)) / (1 << 30);
+        if (per_request != null) {
+            std.log.info("flashnext: no --context: a window of {d} tokens (the model's is {d}); each request reserves its own rows from the {d:.2} GiB left", .{ w, o.context, gib });
+        } else std.log.info("flashnext: --parallel {d} with no --context: a window of {d} tokens a stream ({d} in all), of {d:.2} GiB left (the model's window is {d})", .{ o.auto_streams, w, w * o.auto_streams, gib, o.context });
+        fitted = w;
+        o.context = w;
+        own.context = w;
+    }
+    const own_seq_bytes = try prompt.seqBytesPaged(@min(o.context + mtp.max_rows, prompt.max_tokens), page_test, own.engine.heads);
+    const stream_bytes = plan.bytes(o.context);
     if (page_tokens > 0) {
         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
@@ -141,12 +228,18 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
+        .draft_kind = if (own.dflash != null) "DFlash2" else null,
+        .window = fitted,
+        // one card, or the two-card split (both ranks keep their half-head states the same way: Session.saveHere)
+        .host_snaps = (o.tp == 1 or (o.tp == 2 and own.engine.tp2 != null)) and page_tokens == 0,
+        .snaps_host_first = o.tp == 2 and own.engine.tp2 != null,
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,
         .rows = if (own.head != null) @intCast(mtp.window()) else 2,
         .prompt_rows = @intCast(own.engine.chunk),
         .stream_bytes = stream_bytes,
+        .per_request = per_request,
         .ctx = own,
         .deinit = F.release,
         .learns = if (o.slide) own else null,
@@ -155,6 +248,17 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .own_glue = own.set == null,
         .follow = if (o.rank != 0) F.follow else null,
     };
+}
+
+/// A shared round's or a shared verify's scores: up to a drafting round's rows (facts' batch_rows).
+fn logitsBytes(round_streams: usize) usize {
+    return @max(round_streams, mtp.round_rows) * prompt.vocabulary * 2;
+}
+
+/// A stream's image rows with --vision (its media state), else none.
+fn visionBytes(o: anytype) usize {
+    const v = o.vision orelse return 0;
+    return @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
 }
 
 /// A captured set must provide every launch before it can replace the owned glue.
@@ -169,4 +273,20 @@ pub fn comparison(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, ctx:
     set.deinit();
     std.log.info("flashnext: the captured set at {s} lacks Flash Next's kernels; its own glue runs", .{dir});
     return null;
+}
+
+/// DFlash2's byte gather over the two-card split's mailbox (a graph node on the pass stream; `check` after a sync).
+fn drafterExchange(t: *@import("cuda_tp2.zig").Tp2) @import("dflash.zig").Exchange {
+    const M = @TypeOf(t.x.*);
+    const X = struct {
+        fn gather(ctx: *anyopaque, mine: u64, all: u64, n: usize, stream: cuda.abi.Stream) anyerror!void {
+            const m: *M = @ptrCast(@alignCast(ctx));
+            return m.allGatherBytes(mine, all, n, stream);
+        }
+        fn check(ctx: *anyopaque) anyerror!void {
+            const m: *M = @ptrCast(@alignCast(ctx));
+            return m.check();
+        }
+    };
+    return .{ .ctx = t.x, .gather = X.gather, .check = X.check };
 }

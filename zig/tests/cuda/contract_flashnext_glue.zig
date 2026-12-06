@@ -320,7 +320,10 @@ pub const Glue = struct {
                 for ([_]u64{ self.ins[0], self.ins[1], self.ins[2], self.ins[3], self.ins[4], o[1] }) |v| a.add(v);
                 a.add(@as(c_int, @intCast(m)));
                 a.add(o[0]);
-                try cuda.launch.launch(self.f.tpr, .{ .grid = .{ .x = nv }, .block = .{ .x = 256 }, .shared = parts.chain_tpr_smem }, s, &a);
+                const sms: u32 = @intCast(try self.rig.gpu.ctx.attribute(.multiprocessor_count));
+                const range = parts.chainTprRows(@intCast(nv), sms);
+                a.add(@as(c_int, @intCast(range)));
+                try cuda.launch.launch(self.f.tpr, parts.chainTpr(@intCast(nv), range), s, &a);
             },
             .scores => {
                 var a: cuda.Args = .{};

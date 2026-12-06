@@ -8,6 +8,7 @@ const hc = @import("cuda_hc.zig");
 const ple_pool = @import("cuda_ple_pool.zig");
 const ple_reader = @import("cuda_ple_reader.zig");
 const ple_fp8 = @import("cuda_ple_fp8.zig");
+const ple_fitq = @import("cuda_ple_fitq.zig");
 
 const golden: u64 = 0x9E3779B97F4A7C15;
 const mix1: u64 = 0xBF58476D1CE4E5B9;
@@ -15,7 +16,7 @@ const mix2: u64 = 0x94D049BB133111EB;
 const prime_step: u64 = 10007;
 pub const max_n: usize = 8;
 pub const max_heads: usize = 64;
-const max_shards: usize = 128;
+pub const max_shards: usize = 128;
 pub const layer: usize = 1;
 
 const Tensor = core.safetensors.Tensor;
@@ -85,6 +86,11 @@ pub const Hash = struct {
             if (h.starts[mid] <= row) lo = mid else hi = mid;
         }
         return .{ .shard = lo, .local = @intCast(row - h.starts[lo]) };
+    }
+
+    /// What a FITQ table must hold for this hash (cuda_ple_fitq.zig).
+    pub fn fitqWant(h: *const Hash) ple_fitq.Want {
+        return .{ .shards = h.shards, .starts = h.starts[0 .. h.shards + 1], .width = h.dh, .offsets = h.offsets[0..h.heads], .sizes = h.sizes[0..h.heads] };
     }
 };
 
@@ -331,8 +337,8 @@ pub fn eosOf(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !i64 {
     return cfg.eos;
 }
 
-/// A table's row format: MLX affine words, NVFP4 codes with E4M3 group scales, or FP8 rows with one table scale.
-pub const Format = enum { mlx, nvfp4, fp8 };
+/// A table's row format: MLX affine words, NVFP4 codes with E4M3 scales, FP8 rows, or FITQ records (cuda_ple_fitq.zig).
+pub const Format = enum { mlx, nvfp4, fp8, fitq };
 
 /// The n-gram table held open for an engine's life: the hash, the scale, and each shard's slices of its mapped file.
 pub const Ngram = struct {
@@ -352,10 +358,12 @@ pub const Ngram = struct {
     warm_ahead: bool = false,
     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
+    fitq: ?*ple_fitq.Table = null,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !Ngram {
+    /// The config's hash, no rows yet.
+    pub fn hashed(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !Ngram {
         const cfg = try readSpec(gpa, io, model_dir);
-        var g: Ngram = .{ .gpa = gpa, .hash = try Hash.init(.{
+        return .{ .gpa = gpa, .hash = try Hash.init(.{
             .vocab = cfg.vocab,
             .ngram = cfg.ngram,
             .per = cfg.per,
@@ -367,6 +375,33 @@ pub const Ngram = struct {
             .ple_dim = cfg.ple_dim,
             .ple_index = cfg.ple_index,
         }), .scale = 1 };
+    }
+
+    /// A FITQ folder's table from `folder` or TF_FLASHNEXT_NGRAM_TABLE's file, held per TF_FLASHNEXT_PLE_HOLD.
+    pub fn initFitq(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, folder: @import("cuda_store.zig").FitqView) !Ngram {
+        return initFitqRanks(gpa, io, model_dir, folder, 1);
+    }
+
+    /// `initFitq` for a server of `ranks` rank processes opening the table (see `ple_fitq.Place.ranks`).
+    pub fn initFitqRanks(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, folder: @import("cuda_store.zig").FitqView, ranks: usize) !Ngram {
+        var g = try hashed(gpa, io, model_dir);
+        errdefer g.deinit();
+        g.format = .fitq;
+        const environment = @import("sys").environment;
+        const path = try environment.path(ple_fitq.table_env, environment.Process.get(.{}, ple_fitq.table_env));
+        const hold = try ple_fitq.holdOf(environment.Process.get(.{}, ple_fitq.hold_env));
+        g.fitq = try ple_fitq.Table.open(gpa, io, folder, path, g.hash.fitqWant(), hold, .{ .ranks = ranks });
+        g.pool = try ple_pool.Pool.create(gpa, io);
+        return g;
+    }
+
+    /// The FITQ table's warm read joined and logged (other formats: nothing to wait for).
+    pub fn settle(g: *Ngram) !void {
+        if (g.fitq) |t| try t.settle();
+    }
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !Ngram {
+        var g = try hashed(gpa, io, model_dir);
         errdefer g.deinit();
         const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
         defer gpa.free(index_path);
@@ -388,6 +423,7 @@ pub const Ngram = struct {
             .mlx => try tableScale(gpa, io, model_dir, wm),
             .nvfp4 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2", true),
             .fp8 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", true),
+            .fitq => unreachable, // initFitq
         };
         const dh = g.hash.dh;
         var key: [180]u8 = undefined;
@@ -412,6 +448,7 @@ pub const Ngram = struct {
                 .mlx => .u32,
                 .nvfp4 => .u8,
                 .fp8 => .f8_e4m3,
+                .fitq => unreachable,
             };
             const w = try file.tensor(try partNameFor(&key, shard, nested, "weight", modelopt), dtype);
             const expected_rows: usize = @intCast(g.hash.starts[shard + 1] - g.hash.starts[shard]);
@@ -436,6 +473,7 @@ pub const Ngram = struct {
     pub fn deinit(g: *Ngram) void {
         g.waitWarm();
         if (g.pool) |p| p.destroy();
+        if (g.fitq) |t| t.close();
         for (g.files.items) |*o| o.close(g.gpa);
         g.files.deinit(g.gpa);
     }
@@ -465,6 +503,7 @@ pub const Ngram = struct {
             .nvfp4 => bytes += advise(g.tables[shard].codes) + advise(g.tables[shard].scales),
             .mlx => bytes += advise(g.w[shard]) + advise(g.s[shard]) + advise(g.b[shard]),
             .fp8 => bytes += advise(g.tables8[shard].codes),
+            .fitq => {}, // its own warm read ran until settle
         };
         std.debug.print("n-gram table: {d:.1} GiB read ahead into the page cache\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
     }
@@ -488,6 +527,7 @@ pub const Ngram = struct {
             const loc = try g.hash.locate(ids[i]);
             const row = out[i * dh ..][0..dh];
             switch (g.format) {
+                .fitq => g.fitq.?.row(loc.shard, loc.local, row),
                 .mlx => try @import("cuda_tfq3.zig").dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
                 .nvfp4, .fp8 => if (g.read_mode == .pread)
                     try g.readers[loc.shard].read(g.gpa, loc.local, row)
@@ -541,55 +581,20 @@ pub const Ngram = struct {
         }
         for (0..tokens.len) |t| {
             const row = out[t * w ..][0..w];
-            if (g.format == .mlx and g.scale != 1) {
-                for (row) |*v| {
-                    const f: f32 = @bitCast(@as(u32, v.*) << 16);
-                    v.* = toBf16(f * g.scale);
-                }
-            }
+            if (g.format == .mlx and g.scale != 1) for (row) |*v| {
+                v.* = toBf16(@as(f32, @bitCast(@as(u32, v.*) << 16)) * g.scale);
+            };
             sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
         }
         @memcpy(history, hist[0..history.len]);
     }
 };
-
-test "a fresh window hashes token 7 into sixteen rows" {
-    const h = try Hash.init(.{
-        .vocab = 248320,
-        .ngram = 3,
-        .per = 8,
-        .base = 20_000_000,
-        .divisor = 128,
-        .shards = 128,
-        .seed = 1234,
-        .eos = 248044,
-        .ple_dim = 2560,
-        .ple_index = 0,
-    });
-    try std.testing.expectEqual(@as(i64, 23703573157769), h.mult[0]);
-    const history = [_]i64{ 248044, 248044 };
-    var ids: [16]i64 = undefined;
-    try lastIds(h, &history, 7, &ids);
-    const want = [_]i64{ 2927653, 34980843, 54748278, 66612378, 97814964, 109013870, 126560393, 151352333, 167888935, 182235580, 215170017, 237467519, 247510681, 278779700, 296141806, 304994522 };
-    try std.testing.expectEqualSlices(i64, &want, &ids);
-    const loc = try h.locate(ids[0]);
-    try std.testing.expectEqual(@as(usize, 1), loc.shard);
-    try std.testing.expectEqual(@as(usize, 427641), loc.local);
-}
-
 test {
     _ = @import("cuda_ple_gather_lanes.zig");
     _ = @import("cuda_ple_nvfp4_test.zig");
     _ = @import("cuda_ple_pool.zig");
     _ = @import("cuda_ple_pool_gather_test.zig");
-}
-
-test {
     _ = @import("cuda_ple_gather.zig");
-}
-
-test {
-    _ = ple_reader;
-    _ = ple_fp8;
-    _ = @import("cuda_ple_ahead.zig");
+    _ = @import("cuda_ple_test.zig");
+    _ = @import("cuda_ple_device.zig");
 }

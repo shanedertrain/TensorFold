@@ -22,7 +22,7 @@ pub const Draw = sample.Draw;
 pub const DrawMode = sample.DrawMode;
 pub const drawMode = sample.drawMode;
 pub const Segment = struct { cache: *state.Cache, rows: usize, parents: ?[]const i32 = null };
-const SegMeta = struct { is_tree: bool = false, max_depth: u32 = 0 };
+pub const SegMeta = struct { is_tree: bool = false, max_depth: u32 = 0 };
 /// The BF16 rows [off, off + rows * hidden * 2) of `buf` replace the normed embeddings of chunk rows [row, row + rows).
 pub const ImageRows = struct { row: u32, rows: u32, buf: mtl.Buffer, off: usize = 0 };
 pub const Options = struct {
@@ -563,23 +563,27 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         for (segments) |seg| if (seg.cache.pending != null and !seg.cache.conv_backed_up) seg.cache.backupBlit(blit);
         blit.end();
     }
-    const e = cb.compute(.serial);
-    if (use_fused_conv) conv.declareConvResources(e, s, segments);
-    glue.embedNorm(&m.glue, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
-    for (options.images) |im| copyBf16(m, e, at(im.buf, im.off), at(s.p, im.row * state.hidden * 2), im.rows * state.hidden);
-    const visits = m.weight_plan.visits[0..m.weight_plan.n_visits];
-    for (visits, 0..) |*v, vi| {
-        const prev_fused = vi > 0 and canPreFuse(v);
-        const prev_fused_norm = vi > 0 and canPreFuseNorm(&m.weight_plan, v);
-        const next_v: ?*const layer_plan.Visit = if (vi + 1 < visits.len) &visits[vi + 1] else null;
-        try visit(m, e, s, v, prev_fused, prev_fused_norm, next_v, final.work_rows, segments, seg_meta[0..segments.len], rows, options.taps, options.meta);
+    if (m.fitq != null) {
+        try @import("fitq_forward.zig").encode(m, cb, s, segments, seg_meta[0..segments.len], rows, final, options);
+    } else {
+        const e = cb.compute(.serial);
+        if (use_fused_conv) conv.declareConvResources(e, s, segments);
+        glue.embedNorm(&m.glue, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
+        for (options.images) |im| copyBf16(m, e, at(im.buf, im.off), at(s.p, im.row * state.hidden * 2), im.rows * state.hidden);
+        const visits = m.weight_plan.visits[0..m.weight_plan.n_visits];
+        for (visits, 0..) |*v, vi| {
+            const prev_fused = vi > 0 and canPreFuse(v);
+            const prev_fused_norm = vi > 0 and canPreFuseNorm(&m.weight_plan, v);
+            const next_v: ?*const layer_plan.Visit = if (vi + 1 < visits.len) &visits[vi + 1] else null;
+            try visit(m, e, s, v, prev_fused, prev_fused_norm, next_v, final.work_rows, segments, seg_meta[0..segments.len], rows, options.taps, options.meta);
+        }
+        if (options.taps) |to| captureTap(m, e, at(s.mlp_normed, 0), to, final.capture_rows, 3);
+        const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
+        glue.logits(&m.glue, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
+        sample.encodeForwardDraw(m, e, s, logits, options.draw, options.draws, m.config.text.unpadded_vocab);
+        commitFullHistories(m, e, s, segments, seg_meta[0..segments.len]);
+        e.end();
     }
-    if (options.taps) |to| captureTap(m, e, at(s.mlp_normed, 0), to, final.capture_rows, 3);
-    const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
-    glue.logits(&m.glue, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
-    sample.encodeForwardDraw(m, e, s, logits, options.draw, options.draws, m.config.text.unpadded_vocab);
-    commitFullHistories(m, e, s, segments, seg_meta[0..segments.len]);
-    e.end();
     cb.commit();
     for (segments) |seg| if (seg.cache.pending != null) {
         seg.cache.conv_backed_up = true;

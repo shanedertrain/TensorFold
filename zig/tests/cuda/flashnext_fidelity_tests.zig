@@ -31,14 +31,14 @@ pub fn run(gpu: check.Gpu, model: []const u8, rank: usize, port: u16, fixture: [
     defer glue.deinit();
     const tri: flash.Tri = .{ .s = stream, .own = &glue };
     const identity = try flash.rank_engine.identity(gpu.gpa, gpu.io, model, context, chunk);
-    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait());
+    const session = try flash.rank_engine.Session.init(gpu.gpa, gpu.io, "127.0.0.1", port, rank, identity, flash.rank_engine.linkWait(), true);
     const e = flash.prompt.Engine.initRank(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, model, 2, rank) catch |err| {
         session.poison();
         session.deinit();
         return err;
     };
     session.engine = e;
-    e.collective = &session.collective;
+    e.collective = if (session.collective) |*c| c else null;
     defer {
         session.deinit();
         e.deinit();
@@ -57,10 +57,10 @@ pub fn run(gpu: check.Gpu, model: []const u8, rank: usize, port: u16, fixture: [
         const row_bytes = flash.prompt.vocabulary * 2;
         const rows = try gpu.gpa.alloc(u8, (case.continuation.len + 1) * row_bytes);
         defer gpu.gpa.free(rows);
-        try session.forward(flash.Tri, tri, &seq, case.prompt, .{});
+        try session.forward(flash.Tri, tri, &seq, case.prompt, .{}, case.prompt.len);
         @memcpy(rows[0..row_bytes], seq.logits);
         for (case.continuation, 0..) |token, i| {
-            try session.forward(flash.Tri, tri, &seq, &.{token}, .{});
+            try session.forward(flash.Tri, tri, &seq, &.{token}, .{}, 0);
             @memcpy(rows[(i + 1) * row_bytes ..][0..row_bytes], seq.logits);
         }
         const name = try std.fmt.allocPrint(gpu.gpa, "{s}.bf16", .{case.id});

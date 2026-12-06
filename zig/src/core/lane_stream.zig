@@ -139,7 +139,9 @@ fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
     job.why = l.why;
     job.kept0 = store.counts.kept;
     job.marks = l.marks;
-    return .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted } };
+    var reuse: lanes.stream.Reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted } };
+    if (h.reply_ends and job.request.max_tokens > 0) reuse.end = .{ .ptr = job, .at = Job.keptEnd };
+    return reuse;
 }
 
 /// A lent state gone at the job's first call: looked up again as at admission, with its fill and load hint.

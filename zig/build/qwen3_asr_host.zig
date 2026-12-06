@@ -1,7 +1,7 @@
 //! Qwen3-ASR's host parts: config, tensors, mel rows and the float64 tower, no GPU.
 const std = @import("std");
 
-pub fn steps(b: *std.Build, all: *std.Build.Step) void {
+pub fn steps(b: *std.Build, strip: bool, all: *std.Build.Step) void {
     const host = b.graph.host;
     const family = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen3_asr/qwen3_asr.zig"), .target = host, .link_libc = true });
     const checks = b.step("test-qwen3-asr-host", "Qwen3-ASR config, tensor names, mel rows and reference ops");
@@ -16,6 +16,7 @@ pub fn steps(b: *std.Build, all: *std.Build.Step) void {
         .root_source_file = b.path("zig/qwen3_asr_check.zig"),
         .target = host,
         .optimize = .ReleaseFast,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{ .{ .name = "qwen3_asr", .module = family }, .{ .name = "core", .module = core }, .{ .name = "tokenizer", .module = tokenizer } },
     }) });

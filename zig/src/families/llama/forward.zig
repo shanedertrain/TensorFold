@@ -106,8 +106,46 @@ fn t(x: wts.Tensor) B {
 }
 const A = B{ .args = true };
 
+/// Dispatch one BF16 dense projection using Llama's row matvec (<= 32 rows) or NAX GEMM (> 32 rows).
+pub fn denseBf16(m: *const Model, e: mtl.ComputeEncoder, d: wts.Dense, in: mtl.Buffer, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
+    denseBf16Off(m, e, d, in, 0, out, out_off, n_rows, ldy);
+}
+
+/// As `denseBf16`, reading the input rows from byte offset `in_off` in `in`.
+pub fn denseBf16Off(m: *const Model, e: mtl.ComputeEncoder, d: wts.Dense, in: mtl.Buffer, in_off: usize, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
+    if (n_rows <= st.batch_rows) {
+        const variant: Glue = if (n_rows <= 1) .matvec_1 else if (n_rows <= 2) .matvec_2 else if (n_rows <= 4) .matvec_4 else if (n_rows <= 8) .matvec_8 else if (n_rows <= 16) .matvec_16 else .matvec_32;
+        e.setPipeline(m.pipe(variant));
+        e.setBuffer(in, in_off, 0);
+        e.setBuffer(d.buf, d.off, 1);
+        e.setValue(MArgs{ .rows = @intCast(n_rows), .n = @intCast(d.n), .k = @intCast(d.k), .ldy = @intCast(ldy) }, 2);
+        e.setBuffer(out, out_off, 3);
+        e.dispatchGroups(mtl.Size.of((d.n + 7) / 8, 1, 1), mtl.Size.of(256, 1, 1));
+        return;
+    }
+    const M: usize = n_rows;
+    const tn = (d.n + 127) / 128;
+    const tm = (M + 63) / 64;
+    e.setPipeline(m.gemm[@intFromBool(M % 64 == 0)][@intFromBool(d.n % 128 == 0)]);
+    e.setBuffer(in, in_off, 0);
+    e.setBuffer(d.buf, d.off, 1);
+    var p: [16]i32 = @splat(0);
+    const vals = [_]usize{ M, d.n, d.k, d.k, d.k, ldy, tn, tm, 2, d.k / 256, 0, 0, 0, 0, 0 };
+    for (vals, 0..) |v, i| p[i] = @intCast(v);
+    e.setBytes(std.mem.asBytes(&p), 2);
+    e.setBuffer(out, out_off, 3);
+    e.dispatchThreads(mtl.Size.of(@as(usize, tn << 2) * 32, (tm + 3) / 4 * 4, 2), mtl.Size.of(32, 4, 2));
+}
+
+/// Post-layer residual tap capture for DFlash2: copies tapped layers' BF16 residuals into `[rows, layers.len, hidden]`.
+pub const Tap = struct {
+    layers: []const u32,
+    buf: mtl.Buffer,
+    pipe: mtl.Pipeline,
+};
+
 /// All rows' logits or the last's; ids on the GPU; the last row drawn on the GPU; committed unwaited into `flight`.
-pub const Out = struct { all: bool = false, timing: ?*Timing = null, ids: ?B = null, draw: ?Draw = null, flight: ?*mtl.CommandBuffer = null };
+pub const Out = struct { all: bool = false, timing: ?*Timing = null, ids: ?B = null, draw: ?Draw = null, flight: ?*mtl.CommandBuffer = null, taps: ?Tap = null };
 
 /// A GPU draw of the last row's logits: argmax, or the keyed sampler at `position` (lanes' gpu_rule and gpu_full).
 pub const Draw = struct {
@@ -223,17 +261,37 @@ fn runImpl(m: *const Model, s: *st.Scratch, segments: []const Segment, ids: []co
     const t0 = if (out.timing != null) seconds() else 0;
     const cb = m.queue.commandBuffer();
     const x = Enc{ .e = cb.compute(.serial), .m = m, .s = s };
+    if (m.fitq) |f| f.useArenas(x.e);
     const W = m.weights;
-    x.glue(.embed, Args{ .rows = nr, .width = @intCast(h) }, &.{ out.ids orelse b(s.ids), bo(W.embed.buf, W.embed.off), A, b(s.resid) }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
+    const ids_b = out.ids orelse b(s.ids);
+    if (m.fitq) |f| if (f.embed_u8 != null) {
+        f.embed(x.e, ids_b.buf, ids_b.off, s.resid, n, h);
+    } else x.glue(.embed, Args{ .rows = nr, .width = @intCast(h) }, &.{ ids_b, bo(W.embed.buf, W.embed.off), A, b(s.resid) }, .{ h, n, 1 }, .{ 256, 1, 1 }, false) else {
+        x.glue(.embed, Args{ .rows = nr, .width = @intCast(h) }, &.{ ids_b, bo(W.embed.buf, W.embed.off), A, b(s.resid) }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);
+    }
     const normed = Args{ .rows = nr, .width = @intCast(h), .eps = c.eps };
     x.glue(.norm, normed, &.{ b(s.resid), t(W.layers[0].input_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-    for (W.layers, 0..) |l, i| try layer(x, segments, l, i, n, hidden_only, if (i + 1 < W.layers.len) W.layers[i + 1].input_norm else null);
+    for (W.layers, 0..) |l, i| {
+        try layer(x, segments, l, i, n, hidden_only, if (i + 1 < W.layers.len) W.layers[i + 1].input_norm else null);
+        if (out.taps) |tp| {
+            for (tp.layers, 0..) |target_ly, slot| if (target_ly == i) {
+                const TArgs = extern struct { rows: u32, width: u32, ntaps: u32, slot: u32 };
+                x.e.setPipeline(tp.pipe);
+                x.e.setBuffer(s.resid, 0, 0);
+                x.e.setValue(TArgs{ .rows = nr, .width = @intCast(h), .ntaps = @intCast(tp.layers.len), .slot = @intCast(slot) }, 1);
+                x.e.setBuffer(tp.buf, 0, 2);
+                x.e.dispatchThreads(mtl.Size.of(h, n, 1), mtl.Size.of(256, 1, 1));
+            };
+        }
+    }
     if (out.all) {
         x.glue(.norm, normed, &.{ b(s.resid), t(W.norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-        x.dense(W.head, s.x, s.logits_all, 0, n, c.vocab);
+        if (m.fitq) |f| if (f.head) |hd| f.dense(x.e, hd, s.x, s.logits_all, 0, n, c.vocab) else x.dense(W.head, s.x, s.logits_all, 0, n, c.vocab) else x.dense(W.head, s.x, s.logits_all, 0, n, c.vocab);
     } else {
         x.glue(.norm, normed, &.{ bo(s.resid, (n - 1) * h * 2), t(W.norm), A, b(s.x) }, .{ 1, 1, 1 }, .{ 256, 1, 1 }, true);
-        if (!hidden_only) x.dense(W.head, s.x, segments[0].cache.logits, 0, 1, c.vocab);
+        if (!hidden_only) {
+            if (m.fitq) |f| if (f.head) |hd| f.dense(x.e, hd, s.x, segments[0].cache.logits, 0, 1, c.vocab) else x.dense(W.head, s.x, segments[0].cache.logits, 0, 1, c.vocab) else x.dense(W.head, s.x, segments[0].cache.logits, 0, 1, c.vocab);
+        }
         if (out.draw) |d| pick(x, segments[0].cache.logits, d);
     }
     x.e.end();
@@ -301,7 +359,21 @@ fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, co
     const nr: u32 = @intCast(n);
     const normed = Args{ .rows = nr, .width = @intCast(h), .eps = c.eps };
     const qkvw = c.qkvWidth();
-    if (l.attn.q.int4 != null and n <= st.batch_rows) {
+    const fl = if (x.m.fitq) |f| &f.layers[i] else null;
+    if (fl) |f| {
+        const fq = x.m.fitq.?;
+        if (f.qkv) |dqkv| {
+            fq.dense(x.e, dqkv, s.x, s.q, 0, n, qkvw);
+        } else {
+            if (f.q) |dq| fq.dense(x.e, dq, s.x, s.q, 0, n, qkvw) else x.dense(l.attn.q, s.x, s.q, 0, n, qkvw);
+            if (f.k) |dk| {
+                if (f.q) |dq| fq.denseReuse(x.e, dq, dk, s.x, s.q, c.queryWidth() * 2, n, qkvw) else fq.dense(x.e, dk, s.x, s.q, c.queryWidth() * 2, n, qkvw);
+            } else x.dense(l.attn.k, s.x, s.q, c.queryWidth() * 2, n, qkvw);
+            if (f.v) |dv| {
+                if (f.q) |dq| fq.denseReuse(x.e, dq, dv, s.x, s.q, (c.queryWidth() + c.kvWidth()) * 2, n, qkvw) else fq.dense(x.e, dv, s.x, s.q, (c.queryWidth() + c.kvWidth()) * 2, n, qkvw);
+            } else x.dense(l.attn.v, s.x, s.q, (c.queryWidth() + c.kvWidth()) * 2, n, qkvw);
+        }
+    } else if (l.attn.q.int4 != null and n <= st.batch_rows) {
         x.q4Rows(&.{ l.attn.q, l.attn.k, l.attn.v }, s.x, s.q, 0, n, qkvw);
     } else {
         x.dense(l.attn.q, s.x, s.q, 0, n, qkvw);
@@ -322,16 +394,26 @@ fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, co
         try attention(x, seg.cache, i, base, seg.rows);
         base += seg.rows;
     }
-    x.dense(l.attn.o, s.att, s.y, 0, n, h);
+    if (fl) |f| if (f.o) |do| x.m.fitq.?.dense(x.e, do, s.att, s.y, 0, n, h) else x.dense(l.attn.o, s.att, s.y, 0, n, h) else x.dense(l.attn.o, s.att, s.y, 0, n, h);
     x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), t(l.post_norm), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
-    if (l.mlp.gate.int4 != null and n <= st.batch_rows) {
+    if (fl) |f| {
+        const fq = x.m.fitq.?;
+        if (f.gate_up) |dgu| {
+            fq.dense(x.e, dgu, s.x, s.gu, 0, n, 2 * c.intermediate);
+        } else {
+            if (f.gate) |dg| fq.dense(x.e, dg, s.x, s.gu, 0, n, 2 * c.intermediate) else x.dense(l.mlp.gate, s.x, s.gu, 0, n, 2 * c.intermediate);
+            if (f.up) |du| {
+                if (f.gate) |dg| fq.denseReuse(x.e, dg, du, s.x, s.gu, c.intermediate * 2, n, 2 * c.intermediate) else fq.dense(x.e, du, s.x, s.gu, c.intermediate * 2, n, 2 * c.intermediate);
+            } else x.dense(l.mlp.up, s.x, s.gu, c.intermediate * 2, n, 2 * c.intermediate);
+        }
+    } else if (l.mlp.gate.int4 != null and n <= st.batch_rows) {
         x.q4Rows(&.{ l.mlp.gate, l.mlp.up }, s.x, s.gu, 0, n, 2 * c.intermediate);
     } else {
         x.dense(l.mlp.gate, s.x, s.gu, 0, n, 2 * c.intermediate);
         x.dense(l.mlp.up, s.x, s.gu, c.intermediate * 2, n, 2 * c.intermediate);
     }
     x.glue(.silu_gu, Args{ .rows = nr, .width = @intCast(c.intermediate) }, &.{ b(s.gu), A, b(s.act) }, .{ c.intermediate, n, 1 }, .{ 256, 1, 1 }, false);
-    x.dense(l.mlp.down, s.act, s.y, 0, n, h);
+    if (fl) |f| if (f.down) |dd| x.m.fitq.?.dense(x.e, dd, s.act, s.y, 0, n, h) else x.dense(l.mlp.down, s.act, s.y, 0, n, h) else x.dense(l.mlp.down, s.act, s.y, 0, n, h);
     if (next) |w| {
         x.glue(.add_norm, normed, &.{ b(s.resid), b(s.y), t(w), A, b(s.x) }, .{ n, 1, 1 }, .{ 256, 1, 1 }, true);
     } else x.glue(.add, Args{ .rows = nr, .width = @intCast(h) }, &.{ b(s.resid), b(s.y), A }, .{ h, n, 1 }, .{ 256, 1, 1 }, false);

@@ -9,11 +9,35 @@ const wt = @import("cuda_prompt_wt.zig");
 /// Graphs a cache holds at most; past it the cache starts over (finished sequences' graphs stay until then).
 const max_graphs = 128;
 
+/// Graphs a slot holds side by side at most, the least recently used one updated past them. Without the pending-row log
+const max_ways = 4;
+
+/// Host values a slot remembers having run without holding them (Slot.recent).
+const max_recent = 8;
+
+/// TF_FLASHNEXT_GRAPH_WAYS: graphs a slot holds, 1 through 4 (default 4); 1 is one graph a slot, updated on each new ke
+pub fn waysSetting() usize {
+    // the startup check refused every malformed value already, so a plain default stands here
+    const v = @import("sys").environment.read(usize, "TF_FLASHNEXT_GRAPH_WAYS", max_ways) catch max_ways;
+    return std.math.clamp(v, 1, max_ways);
+}
+
 var gens = std.atomic.Value(u64).init(1);
 
-/// A sequence's or a draft's own number for the keys: a freed one's graphs never match a new one at its addresses.
+/// A sequence's or a draft's own number (Seq.gen, Draft.gen).
 pub fn nextGen() u64 {
     return gens.fetchAdd(1, .monotonic);
+}
+
+/// TF_FLASHNEXT_GRAPH_REUSE (default on): keys hold no sequence number, so a lane's next stream on the same buffers
+pub fn reuseSetting() bool {
+    // the startup check refused every malformed value already, so a plain default stands here
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_GRAPH_REUSE", true) catch true;
+}
+
+/// What a key takes of a sequence's or draft's number: none while graphs are reused across streams.
+fn genOf(gen: u64) u64 {
+    return if (reuseSetting()) 0 else gen;
 }
 
 /// On by default (the same kernels, launched from a graph); TF_FLASHNEXT_WINDOW_GRAPH=0: every pass eagerly.
@@ -22,9 +46,18 @@ pub fn enabled() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH", true) catch true;
 }
 
-/// TF_FLASHNEXT_WINDOW_GRAPH_PARITY=1: retain both whole-accept state/spare pointer directions.
-pub fn retainSettleGraphs() bool {
-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", false) catch false;
+/// TF_FLASHNEXT_SHARED_GRAPH_FLEX (default 1): staged shared verify graphs use fixed max-chunks (wt.nch),
+pub fn sharedFlexOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_SHARED_GRAPH_FLEX", true) catch true;
+}
+
+/// Power-of-2 bucketed QSA score grid for staged shared graphs: 0 only when `cap` can never enter sparse QSA,
+pub fn bucketScoreGrid(max_blocks: usize, nb: usize, cap: usize) usize {
+    if (nb == 0 or cap / wt.index_ratio <= wt.index_top) return 0;
+    const max_g = (nb + 255) / 256;
+    const raw = @max((max_blocks + 255) / 256, 4);
+    const pow = std.math.ceilPowerOfTwo(usize, raw) catch max_g;
+    return @min(pow, max_g);
 }
 
 /// attnRows' host values for rows ending at `ends` in a `cap`-token cache: dense chunks, the score grid (0: none).
@@ -117,18 +150,7 @@ pub const Key = struct {
     pub fn init(seq: anytype, pos0: usize, rows: usize, s: *const parts.Scratch, scores: u64, model: u64, hooks: parts.Hooks) Key {
         var h: Hash = .{};
         h.geometry(.at(pos0 + rows, seq.cap));
-        h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams });
-        if (retainSettleGraphs()) {
-            var parity: u64 = 0;
-            if (hooks.keep) |keep| if (seq.state.len != 0) {
-                for (keep.layers) |layer| {
-                    if (layer.state_out == 0) continue;
-                    parity = @intFromBool(seq.state[0].ptr < layer.state_out);
-                    break;
-                }
-            };
-            h.fixed(parity); // a shape bucket: the full pointers still move in place below
-        }
+        h.values(&[_]u64{ genOf(seq.gen), seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams, if (hooks.taps) |t| t.out else 0, hooks.head_pick, hooks.head_topk_buf, hooks.head_topk_k });
         h.keep(hooks.keep);
         if (hooks.tail) |tail| { // absent (the switch off): the key hashes as before
             h.fixed(1);
@@ -161,21 +183,58 @@ pub const SharedKey = struct {
     rows: u32,
     /// The round's attention in one launch (cuda_batch_lanes.useAttn), other kernels than the per-lane ones.
     attn: bool,
+    /// Per-lane GDN + PLE descriptors are device-staged so graphs replay across differing per-lane row splits/buffers.
+    staged: bool = false,
     shape: u64,
     moving: u64,
 
-    pub fn init(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool) SharedKey {
+    pub fn init(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, taps: u64, head_pick: u64, head_topk_buf: u64, head_topk_k: u16, attn: bool, staged: bool) SharedKey {
         var h: Hash = .{};
         var rows: usize = 0;
+        if (staged) {
+            const flex = sharedFlexOn();
+            var max_chunks: usize = 0;
+            var max_blocks: usize = 0;
+            var max_cap: usize = 0;
+            var max_rows: usize = 0;
+            var has_keep = false;
+            for (lanes) |l| {
+                const ends = l.pos + l.rows;
+                if (ends / wt.index_ratio > wt.index_top) {
+                    const nb = parts.scoreStride(l.seq.cap);
+                    max_blocks = @max(max_blocks, @min(nb, (ends + wt.index_ratio - 1) / wt.index_ratio));
+                }
+                max_chunks = @max(max_chunks, (@min(ends, wt.dense_keys) + 511) / 512);
+                max_cap = @max(max_cap, l.seq.cap);
+                max_rows = @max(max_rows, l.rows);
+                if (!has_keep) if (l.keep) |kp| for (kp.layers) |lk| {
+                    if (lk.proj != 0 or lk.hist != 0) {
+                        has_keep = true;
+                        break;
+                    }
+                };
+                rows += l.rows;
+            }
+            const nb_max = parts.scoreStride(max_cap);
+            const bl = @import("cuda_batch_lanes.zig");
+            if (flex and lanes.len > 1) max_chunks = wt.nch else max_chunks = @max(max_chunks, 1);
+            const score_grid: usize = if (flex) bucketScoreGrid(max_blocks, nb_max, max_cap) else if (max_blocks > 0) (max_blocks + 255) / 256 else 0;
+            const row_cap: u64 = if (max_rows <= 8) 8 else if (max_rows <= 16) 16 else 32;
+            const key_lanes: u32 = if (flex) bl.bucketLanes(lanes.len) else @intCast(lanes.len);
+            h.fixed(@intFromBool(has_keep));
+            h.fixed(row_cap);
+            h.values(&[_]u64{ max_chunks, score_grid, nb_max, s.h, s.cap, scores, model, out, taps, head_pick, head_topk_buf, head_topk_k, s.lanes_tab, s.gdn_lanes_tab });
+            return .{ .lanes = key_lanes, .rows = @intCast(rows), .attn = attn, .staged = true, .shape = h.shape.final(), .moving = h.moving.final() };
+        }
         for (lanes) |l| {
             h.fixed(l.rows);
             h.geometry(.at(l.pos + l.rows, l.seq.cap));
-            h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
+            h.values(&[_]u64{ genOf(l.seq.gen), pieces(l.seq), l.seq.cap, l.streams, l.logits });
             h.keep(l.keep);
             rows += l.rows;
         }
-        h.values(&[_]u64{ s.h, s.cap, scores, model, out });
-        return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .shape = h.shape.final(), .moving = h.moving.final() };
+        h.values(&[_]u64{ s.h, s.cap, scores, model, out, taps, head_pick, head_topk_buf, head_topk_k });
+        return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .staged = false, .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
 
@@ -215,6 +274,23 @@ pub const RollbackKey = struct {
     }
 };
 
+/// Staged batched rollback replay over 1..16 lanes (roll.replayMany): one reusable graph per bucketed (row_cap, lanes).
+pub const RollbackManyKey = struct {
+    row_cap: u32,
+    lanes: u32 = 16,
+    shape: u64,
+    moving: u64,
+
+    pub fn init(row_cap: u32, nl: u32, n_linear: usize, heads_nk: u32, heads_nv: u32, layers_ptr: u64, s: *const parts.Scratch) RollbackManyKey {
+        var h: Hash = .{};
+        h.fixed(n_linear);
+        h.fixed(heads_nk);
+        h.fixed(heads_nv);
+        h.values(&[_]u64{ layers_ptr, s.h, s.cap, s.gdn_lanes_tab });
+        return .{ .row_cap = row_cap, .lanes = nl, .shape = h.shape.final(), .moving = h.moving.final() };
+    }
+};
+
 /// A key without what moves between runs of one held graph (`moving`): the graph's slot.
 pub fn slotOf(key: anytype) @TypeOf(key) {
     var slot = key;
@@ -222,57 +298,147 @@ pub fn slotOf(key: anytype) @TypeOf(key) {
     return slot;
 }
 
+/// A pass's decision (cuda.step_graph.Action): its slot is the slot's number, its way the graph's place in the slot.
+pub const Action = cuda.step_graph.Action;
+
 pub fn Cache(comptime K: type) type {
     return struct {
         const Self = @This();
-        /// A held graph and the whole key it was last recorded for; the map holds it under its slot (slotOf).
-        const Held = struct { key: K, exec: cuda.graph.Exec };
-        map: std.AutoHashMapUnmanaged(K, Held) = .empty,
+        /// A held graph, the whole key it was last recorded for and when it last ran (the cache's tick).
+        const Held = struct { key: K, exec: cuda.graph.Exec, used: u64 };
+        /// A slot's held graphs (slotOf: the same launches), up to `ways` of them for different host values, and the
+        const Slot = struct {
+            held: [max_ways]?Held = @splat(null),
+            recent: [max_recent]u64 = @splat(0),
+            next: usize = 0,
+
+            /// Whether `moving` ran here lately without a graph of its own (0 marks an empty entry: a hash of 0 counts
+            fn cameBack(sl: *const Slot, moving: u64) bool {
+                return moving != 0 and std.mem.indexOfScalar(u64, &sl.recent, moving) != null;
+            }
+
+            fn remember(sl: *Slot, moving: u64) void {
+                sl.recent[sl.next] = moving;
+                sl.next = (sl.next + 1) % max_recent;
+            }
+        };
+        /// Slots by number: the deciding rank's numbers, which the other rank's cache takes from its actions.
+        slots: std.AutoHashMapUnmanaged(u32, Slot) = .empty,
+        /// The deciding rank's number for each slot it captured (slotOf of a key).
+        ids: std.AutoHashMapUnmanaged(K, u32) = .empty,
+        /// Slot numbers are never reused, so an action never names a cleared slot's graphs.
+        next_id: u32 = 1,
         /// Slots run once eagerly and are captured the second time (a one-off pass would never pay its capture back).
         seen: std.AutoHashMapUnmanaged(K, void) = .empty,
-        /// Every run, including eager warm-ups and disabled-graph fallbacks; updates and replays split graph launches.
-        calls: u64 = 0,
+        /// Graphs held in all slots.
+        held: usize = 0,
+        tick: u64 = 0,
         captures: u64 = 0,
         replays: u64 = 0,
+        /// Passes run eagerly (a new slot's first sighting, a full cache, a failed capture).
+        eagers: u64 = 0,
         /// Held graphs re-recorded at a new length, for a new sequence or on other buffers and updated in place.
         updates: u64 = 0,
+        /// The other rank: graphs recorded where the leader replayed (its own buffers moved where the leader's did not)
+        mended: u64 = 0,
+        /// Graphs a slot holds (TF_FLASHNEXT_GRAPH_WAYS), read at the first run (0: not yet).
+        ways: usize = 0,
+        /// TF_FLASHNEXT_GRAPH_REUSE, read at the first run (null: not yet); off: every new key fills a free way.
+        reuse: ?bool = null,
         /// A capture failed: every later pass runs eagerly (logged once).
         off: bool = false,
 
         pub fn clear(c: *Self, gpa: std.mem.Allocator) void {
-            var it = c.map.valueIterator();
-            while (it.next()) |h| h.exec.deinit();
-            c.map.clearAndFree(gpa);
+            var it = c.slots.valueIterator();
+            while (it.next()) |sl| for (&sl.held) |*h| if (h.*) |*x| x.exec.deinit();
+            c.slots.clearAndFree(gpa);
+            c.ids.clearAndFree(gpa);
             c.seen.clearAndFree(gpa);
+            c.held = 0;
         }
 
         /// `pass.run()` (kernels only: its uploads already queued) as `key`'s graph, captured first when new.
         pub fn run(c: *Self, gpa: std.mem.Allocator, stream: cuda.Stream, key: K, pass: anytype) !void {
-            c.calls += 1;
-            if (c.off) return pass.run();
+            return c.apply(gpa, stream, try c.decide(gpa, key), key, pass);
+        }
+
+        /// The policy for `key`: replay a held graph of its slot, capture it beside them, update the least recently
+        pub fn decide(c: *Self, gpa: std.mem.Allocator, key: K) !Action {
+            if (c.off) return .{};
+            if (c.ways == 0) c.ways = waysSetting();
+            if (c.reuse == null) c.reuse = reuseSetting();
             const slot = slotOf(key);
-            if (c.map.getPtr(slot)) |h| {
-                if (std.meta.eql(h.key, key)) {
-                    c.replays += 1;
-                    return h.exec.launchOn(stream);
+            if (c.ids.get(slot)) |id| {
+                const sl = c.slots.getPtr(id) orelse return .{};
+                var free: ?usize = null;
+                var lru: ?usize = null;
+                for (sl.held[0..c.ways], 0..) |h, i| {
+                    if (h) |x| {
+                        if (std.meta.eql(x.key, key)) return .{ .op = .replay, .slot = id, .way = @intCast(i) };
+                        if (lru == null or x.used < sl.held[lru.?].?.used) lru = i;
+                    } else if (free == null) free = i;
                 }
-                // the same pass at another length, sequence or lane: recorded again, the held graph updated in place
-                refresh(stream, pass, &h.exec) catch |err| return c.fail(err, pass);
-                h.key = key;
-                c.updates += 1;
-                return h.exec.launchOn(stream);
+                // values met before (the other set of a kept window's states): a graph of its own beside the others
+                if (free != null and c.held < max_graphs and (!c.reuse.? or sl.cameBack(key.moving))) return .{ .op = .capture, .slot = id, .way = @intCast(free.?) };
+                // the same pass at another length, sequence or lane: recorded again, the oldest graph updated in place
+                const way = lru orelse return .{};
+                // the key it held, met once: a way of its own if it comes back (Slot.recent)
+                sl.remember(sl.held[way].?.key.moving);
+                return .{ .op = .update, .slot = id, .way = @intCast(way) };
             }
-            if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
-            if (!c.seen.contains(slot)) {
-                try c.seen.put(gpa, slot, {});
+            if (c.held >= max_graphs or c.seen.count() >= 4 * max_graphs) return .{ .clear = true };
+            const eager_first = if (K == SharedKey) !(key.staged and key.lanes == 1 and @import("dflash.zig").overlapOptOn()) else if (K == RollbackManyKey) !(key.lanes == 1 and @import("dflash.zig").overlapOptOn()) else true;
+            if (eager_first and !c.seen.contains(slot)) return .{};
+            const id = c.next_id;
+            c.next_id += 1;
+            try c.ids.put(gpa, slot, id);
+            return .{ .op = .capture, .slot = id };
+        }
+
+        /// `pass.run()` as `a` says, on this cache's slot `a.slot` and way `a.way`. A held graph recorded for another
+        pub fn apply(c: *Self, gpa: std.mem.Allocator, stream: cuda.Stream, a: Action, key: K, pass: anytype) !void {
+            if (a.clear) c.clear(gpa);
+            if (c.off) return pass.run();
+            if (a.op == .eager) {
+                // a new slot's first sighting (the deciding rank's next sighting captures it)
+                try c.seen.put(gpa, slotOf(key), {});
+                c.eagers += 1;
+                c.report();
                 return pass.run();
             }
-            var exec = capture(stream, pass) catch |err| return c.fail(err, pass);
-            errdefer exec.deinit();
-            try c.map.put(gpa, slot, .{ .key = key, .exec = exec });
+            if (a.way >= max_ways or a.slot == 0) return error.BadGraphAction;
+            c.tick += 1;
+            const got = try c.slots.getOrPut(gpa, a.slot);
+            if (!got.found_existing) got.value_ptr.* = .{};
+            const h = &got.value_ptr.held[a.way];
+            if (h.*) |*x| {
+                if (a.op == .replay and std.meta.eql(x.key, key)) {
+                    x.used = c.tick;
+                    c.replays += 1;
+                    c.report();
+                    return x.exec.launchOn(stream);
+                }
+                refresh(stream, pass, &x.exec) catch |err| return c.fail(err, pass);
+                x.key = key;
+                x.used = c.tick;
+                if (a.op == .update) c.updates += 1 else c.mended += 1;
+                c.report();
+                return x.exec.launchOn(stream);
+            }
+            const exec = capture(stream, pass) catch |err| return c.fail(err, pass);
+            h.* = .{ .key = key, .exec = exec, .used = c.tick };
+            c.held += 1;
             c.captures += 1;
-            if (c.captures % 64 == 1) std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
-            try exec.launchOn(stream);
+            if (a.op != .capture) c.mended += 1;
+            c.report();
+            return exec.launchOn(stream);
+        }
+
+        /// One line every 256 passes: what the cache did with them (the counts since the start).
+        fn report(c: *const Self) void {
+            const n = c.captures + c.updates + c.replays + c.eagers;
+            if (n % 256 != 0) return;
+            std.log.info("{s} graphs after {d} passes: {d} captured, {d} updated, {d} replayed, {d} eager, {d} mended, {d} held", .{ @typeName(K), n, c.captures, c.updates, c.replays, c.eagers, c.mended, c.held });
         }
 
         /// The stream is out of capture again: this pass eagerly, and the ones after it.
@@ -289,15 +455,19 @@ pub const Graphs = struct {
     window: Cache(Key) = .{},
     head: Cache(HeadKey) = .{},
     rollback: Cache(RollbackKey) = .{},
+    rollback_many: Cache(RollbackManyKey) = .{},
     shared: Cache(SharedKey) = .{},
     head_many: Cache(HeadManyKey) = .{},
+    halves: @import("cuda_tp2_halves_graph.zig").Cache = .{},
 
     pub fn clear(g: *Graphs, gpa: std.mem.Allocator) void {
         g.window.clear(gpa);
         g.head.clear(gpa);
         g.rollback.clear(gpa);
+        g.rollback_many.clear(gpa);
         g.shared.clear(gpa);
         g.head_many.clear(gpa);
+        g.halves.clear();
     }
 };
 
@@ -336,7 +506,7 @@ fn refresh(stream: cuda.Stream, pass: anytype, exec: *cuda.graph.Exec) !void {
     exec.* = fresh;
 }
 
-/// A window's uploads ahead of its pass: ids and positions, then its n-gram rows gathered and queued behind one fence.
+/// A window's uploads ahead of its pass: ids and positions, then its n-gram inputs (Pass.stageNgram) behind one fence.
 pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
     const s = p.s;
     const n = ids.len;
@@ -347,13 +517,7 @@ pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
     p.prepared = true;
     defer p.prepared = was;
     try p.stage(ids);
-    const emb = s.hostEmb(n);
-    const xs = s.hostXs(n);
-    var gather: parts.Gather = .{ .ngram = p.m.ngram, .history = p.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = p.io, .lanes = p.lanes };
-    gather.main();
-    if (gather.failed) |err| return err;
-    try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
-    try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
+    try p.stageNgram(ids);
     try s.uploaded();
     p.staged = true;
 }

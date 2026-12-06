@@ -575,3 +575,4 @@ kernel void tf_inkling2_expert_combine(
     acc += weights[r * 8 + j] * float(picked[(size_t(r) * 8 + j) * a.channels + d]);
   out[size_t(r) * a.channels + d] = bfloat(acc);
 }
+

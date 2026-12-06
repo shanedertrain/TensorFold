@@ -63,12 +63,15 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_SHARED_PRICE_LOG", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 logs the shared plain price, a line a round)" },
     .{ .name = "TENSORFOLD_DEVICE_CHECK", .scope = .common, .kind = .flag, .forms = "0 or 1 (0 skips serve's device-profile check; default 1)" },
     .{ .name = "TENSORFOLD_REQUEST_LOG_REPLIES", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 also records each finished reply in TENSORFOLD_REQUEST_LOG's file; default 0)" },
+    .{ .name = "TENSORFOLD_FITQ_CHECK_THREADS", .scope = .common, .kind = .positive, .forms = "a whole thread count from 1 to the CPU count (default 6)" },
+    .{ .name = "TENSORFOLD_FITQ_RECHECK", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 runs the full FITQ payload check even with a matching record; default 0)" },
     .{ .name = "TENSORFOLD_VIDEO_TOKENS", .scope = .common, .kind = .u64, .forms = "a nonnegative whole video-token budget (default 16384; unsigned 64-bit count)" },
     .{ .name = "TENSORFOLD_MAX_PDF_PAGES", .scope = .common, .kind = .positive, .forms = "a whole number from 1 to 4294967295 (capped by --vision-max-images)" },
     .{ .name = "TENSORFOLD_PARALLEL", .scope = .common, .kind = .parallel, .trim = " \t", .min = 1, .max = 4096, .forms = "a whole number from 1 to 4096, or auto (up to 8 lanes; the --parallel flag wins when present)" },
     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .scope = .common, .kind = .percent, .trim = " \t", .forms = "a whole percentage from 0 to 100" },
     .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 disables waiting)" },
     .{ .name = "TENSORFOLD_PRIORITY_AGE_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 keeps foreground-first FIFO)" },
+    .{ .name = "TENSORFOLD_PREFILL_TOGETHER", .scope = .common, .kind = .flag, .trim = " \t", .forms = "0 or 1 (0 disables batched prefill calls across waiting prompts; default 1)" },
     .{ .name = "TENSORFOLD_RESTORE_PREFETCH", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit read count (0 disables reading ahead; capped at 65536)" },
     .{ .name = "TENSORFOLD_RESTORE_PREFETCH_GIB", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit GiB count (capped at 16777216)" },
     .{ .name = "TENSORFOLD_RESTORE_PREFETCH_MS", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "whole unsigned 64-bit milliseconds (capped at 1099511627776)" },
@@ -78,6 +81,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_RANK_SECRET_FILE", .scope = .common, .kind = .path, .forms = "a path without control characters to a file only its owner can read, holding 32 bytes to 4 KiB of key" },
     .{ .name = "TENSORFOLD_CUDA_KERNELS", .scope = .cuda, .kind = .path, .forms = "a captured kernel set's folder without control characters, or native for the engine's own kernels" },
     .{ .name = "TF_NCCL_LIB", .scope = .cuda, .kind = .path, .forms = "an NCCL library path without control characters, or blank for libnccl.so.2" },
+    .{ .name = "TF_TP_INBOX", .scope = .cuda, .kind = .word, .trim = " ", .words = &.{ "host", "device", "auto" }, .forms = "host, device or auto (where TP mailbox inboxes live; default host)" },
     .{ .name = "TF_CUDA_DEVICE", .scope = .cuda, .kind = .device, .trim = " ", .forms = "a whole GPU ordinal from 0 to 4294967295, or empty for the default" },
     .{ .name = "TF_CUDA_SCHED", .scope = .cuda, .kind = .word, .trim = " \t", .words = &.{ "auto", "spin", "yield", "blocking" }, .forms = "auto, spin, yield or blocking (how the host waits for the GPU; unset keeps the driver's auto)" },
     .{ .name = "TF_CUDA_SEGMENTS", .scope = .cuda, .kind = .segments, .trim = " ", .forms = "a whole number from 1 to 4, or empty for the default" },
@@ -230,6 +234,23 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_HY4_DRAFT_BITS", .scope = .metal, .kind = .u32, .only = &.{ 4, 8, 16 }, .forms = "4, 8 or 16 (Hy4-flash's DFly2 linears quantized at load; default 16, BF16)" },
     .{ .name = "TF_FLASHNEXT_PROMPT_BF16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_DEVICE_ARGMAX", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH2_LOG", .scope = .flashnext, .kind = .size, .forms = "a whole count of DFlash2 block passes whose drafts are logged (default 0)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH2_PLAIN_CONTEXT", .scope = .flashnext, .kind = .size, .forms = "a whole token count from 0 to the native size maximum (default 2048; 0 never makes a DFlash2 round plain)" },
+    .{ .name = "TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS", .scope = .flashnext, .kind = .size, .forms = "a whole stream count from 0 to the native size maximum (default 12; 0 never makes a DFlash2 round plain)" },
+    .{ .name = "TF_FLASHNEXT_FITQ_CHUNK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_GDN_CHUNK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: 32-row tensor-core chunked prompt DeltaNet; 0: sequential recurrence; default 1)" },
+    .{ .name = "TF_FLASHNEXT_GDN_NORM_SHIFT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_GRAPH_REUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_GRAPH_WAYS", .scope = .flashnext, .kind = .size, .forms = "a whole graph count from 0 to the native size maximum (default 4; clamped to 1 through 4)" },
+    .{ .name = "TF_FLASHNEXT_LATE_STORE", .scope = .flashnext, .kind = .size, .forms = "a whole pending-row count from 0 to the native size maximum (default 0; above 48 acts as 48)" },
+    .{ .name = "TF_FLASHNEXT_PLANT_REPLY_END", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1, proofs only: a kept reply end's first DeltaNet state is zeroed; default 0)" },
+    .{ .name = "TF_FLASHNEXT_SHARED_GRAPH_FLEX", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1; fixes staged shared-graph chunks to wt.nch, buckets QSA score_grid to powers of 2 >= 4, and fixes lane grid to gdn_lanes_max so graphs replay across chunk boundaries, dense->sparse transition, and lane ramp-down)" },
+    .{ .name = "TF_FLASHNEXT_TP2_EXACT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: two cards exchange every expert slot in fp32 and sum them as one card does; default 0)" },
+    .{ .name = "TF_FLASHNEXT_TP2_SHARED", .scope = .flashnext, .kind = .word, .words = &.{ "cols", "layers", "rank0", "width" }, .forms = "cols, layers, rank0 or width (where two cards run the shared expert: cols halves the down's output columns, layers gives each layer's whole shared expert to one card by parity, rank0 to card 0, width halves its width; default layers; width is cols in verification mode)" },
+    .{ .name = "TF_FLASHNEXT_TP2_SLOT_MB", .scope = .flashnext, .kind = .size, .min = 1, .max = 64, .forms = "whole MiB a TP2 mailbox slot holds, 1 to 64 (default 20: fits a 2,048-row half's 12 MiB gather and 20 MiB fp32 MoE sum in 1 CE trip)" },
+    .{ .name = "TF_FLASHNEXT_TP2_SUM_Q16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: two cards' expert sums cross in per-256-col block-scaled int16, 15-bit mantissa, 48.4% fewer PCIe bytes; default 1)" },
+    .{ .name = "TF_FLASHNEXT_WINDOW_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1; 0: at --tp 2 a drafted round's draws and rollbacks go lane by lane, each rollback with its own frame, stream wait and ack)" },
     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_LANE_PARTS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_KEEP_INPASS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
@@ -255,6 +276,10 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
     .{ .name = "TF_FLASHNEXT_PROFILE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_FLASHNEXT_LOAD_DIGEST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_FLASHNEXT_DEVICE_NGRAM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_TP2_HALVES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 splits prompt chunks in halves on TP2)" },
+    .{ .name = "TF_FLASHNEXT_NGRAM_TABLE", .scope = .flashnext, .kind = .path, .forms = "a path without control characters to an n-gram table file" },
     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
@@ -278,7 +303,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_GLM_INDEX_CUDA", .scope = .glm, .kind = .word, .words = &.{ "1", "0", "scores" }, .forms = "1 (both kernels), 0 (neither) or scores (scores only; unset or blank is both)" },
     .{ .name = "TF_GLM_KV_HOST_GIB", .scope = .glm, .kind = .real, .forms = "a finite GiB amount of at least 0 (unset or blank uses one full window and 16 rows a page)" },
     .{ .name = "TF_GLM_INDEX_SPLIT", .scope = .glm, .kind = .u32, .forms = "a whole prompt position from 0 to 4294967295 (split from that position; 0 never splits; default 2048)" },
-};
+} ++ @import("environment_fitq.zig").rules;
 
 pub const rules = stock_rules ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules;
 
@@ -508,6 +533,7 @@ pub const Process = struct {
 
 test {
     _ = @import("environment_test.zig");
+    _ = @import("environment_fitq.zig");
     _ = @import("environment_flashnext_test.zig");
     _ = @import("environment_kv_test.zig");
     _ = @import("environment_kolibri_test.zig");

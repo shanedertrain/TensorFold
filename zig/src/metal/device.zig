@@ -11,6 +11,51 @@ const metal4 = @import("metal4.zig");
 const Id = objc.Id;
 
 extern "c" fn MTLCreateSystemDefaultDevice() ?Id;
+extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
+
+/// IORegistry's AGXAccelerator "gpu-core-count" (IOKit and CoreFoundation opened at run time, so no build links
+fn registryGpuCores() ?u32 {
+    const io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", 1) orelse return null;
+    const cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1) orelse return null;
+    const Fns = struct {
+        matching: *const fn ([*:0]const u8) callconv(.c) ?*anyopaque,
+        service: *const fn (u32, ?*anyopaque) callconv(.c) u32,
+        property: *const fn (u32, *anyopaque, ?*anyopaque, u32) callconv(.c) ?*anyopaque,
+        release_obj: *const fn (u32) callconv(.c) i32,
+        string: *const fn (?*anyopaque, [*:0]const u8, u32) callconv(.c) ?*anyopaque,
+        release: *const fn (*anyopaque) callconv(.c) void,
+        type_of: *const fn (*anyopaque) callconv(.c) usize,
+        number_type: *const fn () callconv(.c) usize,
+        number_value: *const fn (*anyopaque, isize, *anyopaque) callconv(.c) bool,
+    };
+    var f: Fns = undefined;
+    inline for (.{
+        .{ "matching", false, "IOServiceMatching" },
+        .{ "service", false, "IOServiceGetMatchingService" },
+        .{ "property", false, "IORegistryEntryCreateCFProperty" },
+        .{ "release_obj", false, "IOObjectRelease" },
+        .{ "string", true, "CFStringCreateWithCString" },
+        .{ "release", true, "CFRelease" },
+        .{ "type_of", true, "CFGetTypeID" },
+        .{ "number_type", true, "CFNumberGetTypeID" },
+        .{ "number_value", true, "CFNumberGetValue" },
+    }) |e| @field(f, e[0]) = @ptrCast(@alignCast(dlsym(if (e[1]) cf else io, e[2]) orelse return null));
+    // kIOMainPortDefault is 0; IOServiceGetMatchingService consumes the matching dictionary
+    const svc = f.service(0, f.matching("AGXAccelerator") orelse return null);
+    if (svc == 0) return null;
+    defer _ = f.release_obj(svc);
+    const key = f.string(null, "gpu-core-count", 0x08000100) orelse return null; // kCFStringEncodingUTF8
+    defer f.release(key);
+    const v = f.property(svc, key, null, 0) orelse return null;
+    defer f.release(v);
+    if (f.type_of(v) != f.number_type()) return null;
+    var n: i32 = 0;
+    if (!f.number_value(v, 3, &n)) return null; // kCFNumberSInt32Type
+    if (n <= 0) return null;
+    const cores: u32 = @intCast(n);
+    return cores;
+}
 
 pub const Error = error{ NoDevice, NoQueue, NoBuffer, NoEvent, NoResidencySet, Unsupported };
 
@@ -80,6 +125,12 @@ pub const Device = struct {
     /// Metal 4 tensor units (applegpu_g17, the M5, and later).
     pub fn tensorUnits(self: Device) bool {
         return self.generation() >= 17;
+    }
+
+    /// The GPU's cores as IORegistry reports them (AGXAccelerator "gpu-core-count"), null when unreadable. Read once
+    pub fn gpuCores(self: Device) ?u32 {
+        _ = self;
+        return registryGpuCores();
     }
 
     pub fn maxWorkingSet(self: Device) u64 {

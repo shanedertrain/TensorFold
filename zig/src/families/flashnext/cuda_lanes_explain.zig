@@ -4,11 +4,15 @@
 pub fn open(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.FlashNextRanksOverTwo => "Flash Next on CUDA runs on one GPU or at --tp 2 (two ranks): serve with --tp 1 or --tp 2",
-        error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
+        error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints and FITQ folders only; serve this MLX checkpoint on one GPU, without --tp",
         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
+        error.FlashNextKv8Unsupported => "--kv-cache fp8 (Flash Next's 8-bit caches) runs on one GPU on our own glue, with whole windows and no --slide: leave out --tp, TF_FLASHNEXT_KV_PAGES, TF_FLASHNEXT_PAGE_TEST, TENSORFOLD_CUDA_KERNELS and --slide, or serve without --kv-cache fp8",
+        error.FlashNextSoloChunkOverRoom => "TF_FLASHNEXT_CHUNK_SOLO's prompt pass does not fit the card beside one stream at this --context: lower it, or unset it for the widest pass that fits",
+        error.FlashNextPassOverRoom => "the prompt pass's scratch at TF_FLASHNEXT_CHUNK's rows does not fit the card after the weights: lower --context or TF_FLASHNEXT_CHUNK, or free device memory",
+        error.FlashNextRoomUnread => "the CUDA memory budget could not be read after the weights loaded; the log names the cause",
         else => null,
     };
 }
@@ -22,7 +26,6 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.FlashNextPagesUnsupported => "TF_FLASHNEXT_KV_PAGES needs one rank, our own glue and no --slide: unset it",
         error.UnsupportedCheckpoint => "the checkpoint differs from the supported Flash Next CUDA layout; the log names its config field",
         error.BadDenseSplit => "TF_FLASHNEXT_SPLIT_DENSE takes 1 (split the BF16 dense projections at --tp 2, the default) or 0",
-        error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
         error.RankDisconnected, error.RankTimeout, error.RemoteRank, error.BadRankFrame => "a tensor-parallel rank failed; restart both ranks from the same checkpoint before retrying",
         else => @import("cuda_images.zig").Vision.explain(err),
         error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",

@@ -14,6 +14,7 @@ const Lane = struct {
     tree_first: ?u32 = null, // the first token of the grown tree read back this round, until a verify carries it
     offered: u32 = 0, // the grown tree's nodes the last verify carried, told to the drafter with its kept rows
     stepped: ?u64 = null, // a prompt pass going a step at a time: the prompt rows the drafter has been given
+    prompt_absorbed: bool = false, // last prompt row absorbed while deferring initial hold to a burst batch
 };
 
 pub const Drafted = struct {
@@ -32,11 +33,13 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    defer_initial_draft: bool = false,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
     pub fn init(gpa: Allocator, target: be.Backend, drafter: dr.Drafter) !Drafted {
         if (target.vtable.prepare_features) |prep| try prep(target.ptr, drafter.taps());
-        return .{ .gpa = gpa, .target = target, .drafter = drafter };
+        const f = drafter.facts();
+        return .{ .gpa = gpa, .target = target, .drafter = drafter, .defer_initial_draft = f.batched and f.fixed_block and drafter.vtable.draft_round == null };
     }
 
     pub fn deinit(x: *Drafted) void {
@@ -72,7 +75,7 @@ pub const Drafted = struct {
     };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .defer_initial_draft = x.defer_initial_draft and !planned, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
     }
 
     const cancellable: [4]be.Backend.VTable = blk: {
@@ -316,6 +319,7 @@ pub const Drafted = struct {
                 lane.offered = 0;
                 pending = r.follow[rows.len - 1];
                 lane.rows = true;
+                lane.prompt_absorbed = false;
             } else {
                 const feed = r.first orelse return error.NoFirstToken;
                 tok.* = switch (feed) {
@@ -323,15 +327,19 @@ pub const Drafted = struct {
                     .value => |v| v,
                 };
                 pending = tok.*;
-                const last = r.stream.prompt_len - 1;
-                if (r.stream.cached <= last) { // the pass computed the prompt's last row (not restored whole)
-                    // right after this stream's own prompt pass: a target keeping one pass's taps refuses another's
-                    const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
-                    try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 });
-                    lane.rows = true;
+                if (lane.prompt_absorbed) {
+                    lane.prompt_absorbed = false;
+                } else {
+                    const last = r.stream.prompt_len - 1;
+                    if (r.stream.cached <= last) { // the pass computed the prompt's last row (not restored whole)
+                        const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
+                        try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 or r.defer_hold });
+                        lane.rows = true;
+                        lane.prompt_absorbed = r.defer_hold;
+                    }
                 }
             }
-            if (r.depth == 0) continue;
+            if (r.depth == 0 or r.defer_hold) continue;
             if (!lane.rows) { // nothing to draft from yet: fillers this round, the drafter from the next
                 lane.filler = r.depth;
                 continue;

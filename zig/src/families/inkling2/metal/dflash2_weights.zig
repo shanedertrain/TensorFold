@@ -1,7 +1,11 @@
 //! Validated config.json and model.safetensors loader for incoai/Inkling-2-Mini-DFlash2.
 const std = @import("std");
+const core_fitq = @import("core").fitq;
 const ck = @import("../../../core/checkpoint_metal.zig");
+const fx = @import("../../../core/fitq_experts_metal.zig");
+const fitq_w = @import("fitq_weights.zig");
 const Model = @import("model.zig").Model;
+const dfq = @import("dflash2_fitq.zig");
 
 pub const hidden: usize = 2304;
 pub const taps_n: usize = 4;
@@ -153,18 +157,40 @@ pub const Weights = struct {
     layers: [layers_n]Layer,
 };
 
+pub const FitqLayer = struct {
+    q_proj: fitq_w.Dense,
+    k_proj: fitq_w.Dense,
+    v_proj: fitq_w.Dense,
+    o_proj: fitq_w.Dense,
+    gate_proj: fitq_w.Dense,
+    up_proj: fitq_w.Dense,
+    down_proj: fitq_w.Dense,
+    attn_conv_proj: fitq_w.Dense,
+    mlp_conv_proj: fitq_w.Dense,
+};
+
+pub const FitqWeights = struct {
+    fc: fitq_w.Dense,
+    hidden_proj: fitq_w.Dense,
+    layers: [layers_n]FitqLayer,
+};
+
 pub const Loaded = struct {
     checkpoint: ck.Checkpoint,
     config: Config,
     weights: Weights,
+    fitq: ?*dfq.State = null,
+    fitq_weights: ?FitqWeights = null,
 
     pub fn deinit(l: *Loaded) void {
+        if (l.fitq) |fq| fq.deinit();
         l.checkpoint.deinit();
         l.* = undefined;
     }
 
     pub fn fixedBytes(l: *const Loaded) u64 {
-        return l.checkpoint.residentBytes();
+        return l.checkpoint.residentBytes() +
+            (if (l.fitq) |fq| fq.residentBytes() else 0);
     }
 };
 
@@ -218,12 +244,74 @@ fn loadLayer(c: *const ck.Checkpoint, i: usize) !Layer {
     };
 }
 
+fn loadFitq(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []const u8, config: Config) !Loaded {
+    var file = try core_fitq.File.open(gpa, io, dir, .{ .records = .home });
+    defer file.close(io);
+    try dfq.checkFile(&file);
+    const st = try dfq.initState(gpa, target.device);
+    errdefer st.deinit();
+    var signs: std.StringHashMapUnmanaged(fx.View) = .empty;
+    defer signs.deinit(gpa);
+    var layers: [layers_n]Layer = undefined;
+    var flayers: [layers_n]FitqLayer = undefined;
+    var b: [128]u8 = undefined;
+    const nm = struct {
+        fn at(buf: []u8, layer: usize, suf: []const u8) ![]const u8 {
+            return std.fmt.bufPrint(buf, "layers.{d}.{s}", .{ layer, suf });
+        }
+    }.at;
+    for (0..layers_n) |i| {
+        layers[i] = .{
+            .in_norm = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "input_layernorm.weight"), &.{hidden}),
+            .post_norm = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "post_attention_layernorm.weight"), &.{hidden}),
+            .q_norm = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "self_attn.q_norm.weight"), &.{head_dim}),
+            .k_norm = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "self_attn.k_norm.weight"), &.{head_dim}),
+            .q_proj = undefined,
+            .k_proj = undefined,
+            .v_proj = undefined,
+            .o_proj = undefined,
+            .gate_proj = undefined,
+            .up_proj = undefined,
+            .down_proj = undefined,
+            .attn_conv = .{ .base = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "attention_conv.base_kernel"), &.{ 2, 2, hidden }), .proj = undefined },
+            .mlp_conv = .{ .base = try dfq.exactTensor(st, target.device, &file, try nm(&b, i, "mlp_conv.base_kernel"), &.{ 2, 2, hidden }), .proj = undefined },
+        };
+        flayers[i] = .{
+            .q_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "self_attn.q_proj.weight"), query_width, hidden),
+            .k_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "self_attn.k_proj.weight"), kv_width, hidden),
+            .v_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "self_attn.v_proj.weight"), kv_width, hidden),
+            .o_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "self_attn.o_proj.weight"), hidden, query_width),
+            .gate_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "mlp.gate_proj.weight"), intermediate, hidden),
+            .up_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "mlp.up_proj.weight"), intermediate, hidden),
+            .down_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "mlp.down_proj.weight"), hidden, intermediate),
+            .attn_conv_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "attention_conv.kernel_projection.weight"), dyn_width, hidden),
+            .mlp_conv_proj = try dfq.loadDense(st, target.device, &file, &signs, try nm(&b, i, "mlp_conv.kernel_projection.weight"), dyn_width, hidden),
+        };
+    }
+    const weights: Weights = .{
+        .fc = undefined,
+        .hidden_norm = try dfq.exactTensor(st, target.device, &file, "hidden_norm.weight", &.{hidden}),
+        .norm = try dfq.exactTensor(st, target.device, &file, "norm.weight", &.{hidden}),
+        .hidden_proj = undefined,
+        .pred_cb = try dfq.exactTensor(st, target.device, &file, "candidate_selector.predecessor_codebook", &.{ padded_vocab, rank }),
+        .succ_cb = try dfq.exactTensor(st, target.device, &file, "candidate_selector.successor_codebook", &.{ padded_vocab, rank }),
+        .layers = layers,
+    };
+    const fw: FitqWeights = .{
+        .fc = try dfq.loadDense(st, target.device, &file, &signs, "fc.weight", hidden, taps_n * hidden),
+        .hidden_proj = try dfq.loadDense(st, target.device, &file, &signs, "candidate_selector.hidden_projection.weight", rank, hidden),
+        .layers = flayers,
+    };
+    return .{ .checkpoint = ck.Checkpoint.init(gpa), .config = config, .weights = weights, .fitq = st, .fitq_weights = fw };
+}
+
 pub fn load(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []const u8) !Loaded {
     const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(cfg_path);
     const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20));
     defer gpa.free(cfg_text);
     const config = try Config.parse(gpa, cfg_text);
+    if (try dfq.isFitqDir(io, dir)) return loadFitq(gpa, io, target, dir, config);
     var checkpoint = ck.Checkpoint.init(gpa);
     errdefer checkpoint.deinit();
     const path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors", .{dir}, 0);

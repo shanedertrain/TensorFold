@@ -243,8 +243,12 @@ pub fn chain(f: cuda.Function, s: cuda.Stream, kind: Kind, h: Heads, rows: usize
     if (kind != .rows) a.add(st_out);
     a.add(cint(rows));
     a.add(ys);
+    if (kind == .tpr) {
+        const range = parts.chainTprRows(h.nv, 74);
+        a.add(cint(range));
+        return cuda.launch.launch(f, parts.chainTpr(h.nv, range), s, &a);
+    }
     const cfg: cuda.launch.Config = switch (kind) {
-        .tpr => .{ .grid = .{ .x = h.nv }, .block = .{ .x = 256 }, .shared = parts.chain_tpr_smem },
         .rows, .rows_to => .{ .grid = .{ .x = h.nv, .y = dv / 16 }, .block = .{ .x = 128 } },
         else => return error.NotAChain,
     };

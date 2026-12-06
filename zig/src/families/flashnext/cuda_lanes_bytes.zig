@@ -15,22 +15,28 @@ pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u6
 pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, drafts: bool) !u64 {
     if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
     const mode = try config.mode(gpa, io, dir);
-    if (mode == .tfq3) {
-        if (world != 1) return error.UnsupportedQuantization;
-        return @import("cuda_tfq3.zig").deviceWeightBytes(gpa, io, dir, drafts);
-    }
+    try config.serves(mode, world);
+    return modeBytes(gpa, io, dir, mode, world, rank, drafts);
+}
+
+/// placementWeightBytes of a folder whose format `mode` is admitted on `world` ranks.
+pub fn modeBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, mode: config.Mode, world: usize, rank: usize, drafts: bool) !u64 {
+    if (mode == .tfq3) return @import("cuda_tfq3.zig").deviceWeightBytes(gpa, io, dir, drafts);
     if (mode == .modelopt) {
         const main = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
         // Dense draft projections and vocabulary rows exceed the affine head's estimate.
         return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
     }
+    // a FITQ folder: the rank's records (at two ranks its experts, half the cut records, the rest whole); the MTP head
+    if (mode == .fitq) return try @import("cuda_fitq_bytes.zig").rankBytes(gpa, io, dir, world, rank) + if (drafts) mtp.headBytes(false, .{ .width = weights.moe_w }) else @as(u64, 0);
     if (world != 1) return error.UnsupportedQuantization;
     const main = try weights.deviceBytes(gpa, io, dir);
     return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) else @as(u64, 0);
 }
 
-/// Whether the MTP head's routed experts are block FP8: its first expert's gate weight is F8_E4M3 (absent: false).
+/// Whether the MTP head's routed experts are block FP8 (first expert's gate is F8_E4M3); a FITQ head prices as NVFP4.
 pub fn headFp8(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
+    if (try @import("core").fitq.present(io, dir)) return false;
     var store = try weights.Store.open(gpa, io, dir);
     defer store.deinit();
     // the store's aliases take the checkpoint's mtp.layers.0... as well as language_model.mtp.layers.0...

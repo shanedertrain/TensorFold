@@ -193,14 +193,14 @@ fn launch(gpu: check.Gpu, s: cuda.Stream, k: Fns, f: Fixture, way: Way, a: std.m
         const lp = try rig.input(tab);
         const li = lp + flash.batch_state.lanes_ptrs;
         inputs = try a.dupe(u8, try rig.inputBytes());
-        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n);
+        try k.g.attnPrepLanes(s, proj, lp, li, qw, kw, iw, inv, q, iq, eps, n, .full);
         try k.g.qsaPoolLanes(s, lp, li, ikw, inv, eps, f.lanes.len, max_rows);
         if (max_blocks > 0) try k.g.qsaScoresLanes(s, iq, lp, li, sc, nb, f.lanes.len, max_rows, max_blocks);
         var args: cuda.Args = .{};
         inline for (.{ sc, li, ids, nk, spr, cint(nb), cint(idw), cint(top), cint(ratio) }) |x| args.add(x);
         try cuda.launch.launch(k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &args);
-        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, kv_heads, chunks);
-        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, kv_heads);
+        try k.g.attnChunksLanes(s, q, lp, li, po, pm, pl, ids, nk, spr, n, .full, chunks);
+        try k.g.attnMergeLanes(s, po, pm, pl, li, ao, nk, spr, n, .full);
     }
     var out: std.ArrayList(u8) = .empty;
     for ([_][2]u64{ .{ q, n * q_heads * head_dim * 2 }, .{ iq, n * index_heads * index_dim * 2 }, .{ ao, n * out_k * 2 }, .{ sc, n * nb * 4 }, .{ ids, n * idw * 4 }, .{ nk, n * 4 }, .{ spr, n * 4 } }) |o| try out.appendSlice(a, try rig.bytes(o[0], o[1]));

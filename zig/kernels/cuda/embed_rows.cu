@@ -79,3 +79,43 @@ extern "C" __global__ void __launch_bounds__(NT) tf_embed_rows_tiles4(const int*
                                                                       float scale) {
     tf_embed_affine::tile4_rows(ids, w, s, b, out, d, npad, scale, tf_embed_affine::ROUND);
 }
+
+#include "embed_coded.cuh"
+
+// FITQ 1.0 int8row embedding rows widened to bf16 and repeated `copies` times (SPEC 5.3).
+extern "C" __global__ void __launch_bounds__(NT) tf_embed_rows_int8row_copies(const int* __restrict__ ids,
+                                                                              const uint8_t* __restrict__ u,
+                                                                              const uint16_t* __restrict__ scale,
+                                                                              __nv_bfloat16* __restrict__ out, int d,
+                                                                              int copies) {
+    using namespace tf_fitq;
+    const int64_t r = blockIdx.x;
+    const int c = blockIdx.y * NT + threadIdx.x;
+    if (8 * c >= d) return;
+    const int64_t tok = ids[r];
+    const uint2 raw = *reinterpret_cast<const uint2*>(u + tok * d + 8 * c);
+    const float sc = h2f_bits(scale[tok]);
+    uint32_t words[2] = {raw.x, raw.y};
+    uint32_t h[4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int v0 = int((words[i] >> (16 * j)) & 0xFFu) - 128;
+            const int v1 = int((words[i] >> (16 * j + 8)) & 0xFFu) - 128;
+            h[2 * i + j] = uint32_t(f2bf_bits(fmul(sc, i2f(v0)))) | (uint32_t(f2bf_bits(fmul(sc, i2f(v1)))) << 16);
+        }
+    }
+    const uint4 o = make_uint4(h[0], h[1], h[2], h[3]);
+    for (int k = 0; k < copies; ++k) *reinterpret_cast<uint4*>(out + (r * copies + k) * d + 8 * c) = o;
+}
+
+// FITQ 1.0 packedrow embedding rows widened to bf16 and repeated `copies` times (SPEC 5.7).
+extern "C" __global__ void __launch_bounds__(NT) tf_embed_rows_coded_copies(const int* __restrict__ ids,
+                                                                            const uint32_t* __restrict__ streams,
+                                                                            const uint16_t* __restrict__ scale,
+                                                                            __nv_bfloat16* __restrict__ out, int d,
+                                                                            int copies, int code, int V, int L, int kS,
+                                                                            int W, float centre, float unit) {
+    tf_embed_coded::rows<0>(ids, streams, scale, out, d, copies, code, V, L, kS, W, centre, unit, NT);
+}

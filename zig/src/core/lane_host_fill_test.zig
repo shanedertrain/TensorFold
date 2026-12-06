@@ -9,6 +9,11 @@ const Event = api.Event;
 const Request = api.Request;
 const Engine = api.Engine;
 
+test {
+    _ = @import("lane_host_fill_many_test.zig");
+    _ = @import("lane_host_reply_end_test.zig");
+}
+
 test "a lane host fills the shortest waiting prompt first, so a short request waits on no long one" {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);

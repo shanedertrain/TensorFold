@@ -6,6 +6,7 @@ const state = @import("cuda_batch_state.zig");
 const cubin_qmm = state.cubin_qmm;
 const qmm_smem = state.qmm_smem;
 const chain_tpr_smem = state.chain_tpr_smem;
+const chain_chunk_smem = state.chain_chunk_smem;
 const gdn_fused_smem = state.gdn_fused_smem;
 const Heads = @import("cuda_heads.zig").Heads;
 
@@ -15,13 +16,31 @@ pub const Gdn = struct {
     chain: cuda.Function,
     chain_to: cuda.Function,
     chain_tpr: cuda.Function,
+    /// fn_gdn_chain_tpr with 16-byte state stores (its bits), where cuda_batch_state.chainTprShort says
+    chain_tpr_short: cuda.Function,
+    /// The chunked tensor-core chain (TF_FLASHNEXT_GDN_CHUNK; whole heads and a rank's half): not today's bits.
+    chain_chunk: cuda.Function,
     /// front + chain + gated norm in one kernel a value head (prompt passes of 64 rows or more).
     fused: cuda.Function,
     norm: cuda.Function,
+    /// A shared pass's lanes in one launch a DeltaNet step (TF_FLASHNEXT_GDN_LANES).
+    lanes_keep: cuda.Function,
+    lanes_front: cuda.Function,
+    lanes_chain: cuda.Function,
+    lanes_shift: cuda.Function,
+    /// Device-staged pointer-indirected lane steps for reusable shared verify and rollback graphs.
+    lanes_keep_p: cuda.Function,
+    lanes_front_p: cuda.Function,
+    lanes_chain_p: cuda.Function,
+    lanes_shift_p: cuda.Function,
+    lanes_roll_p: cuda.Function,
+    /// Fused gated norm + conv shift + rollback keeps over all lanes (by value and pointer-indirected).
+    lanes_norm: cuda.Function,
+    lanes_norm_p: cuda.Function,
 
     /// The entry point of `field` for the full heads (suffix "") or a twin set (suffix "_h8").
     pub fn symbol(comptime field: []const u8, comptime suffix: [:0]const u8) [:0]const u8 {
-        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm" };
+        const names = .{ .front = "fn_gdn_front", .chain = "fn_gdn_rows", .chain_to = "fn_gdn_rows_to", .chain_tpr = "fn_gdn_chain_tpr", .chain_tpr_short = "fn_gdn_chain_tpr_short", .chain_chunk = "fn_gdn_chain_chunk", .fused = "fn_gdn_fused", .norm = "fn_gdn_norm", .lanes_keep = "fn_gdn_lanes_keep", .lanes_front = "fn_gdn_lanes_front", .lanes_chain = "fn_gdn_lanes_chain", .lanes_shift = "fn_gdn_lanes_shift", .lanes_keep_p = "fn_gdn_lanes_keep_p", .lanes_front_p = "fn_gdn_lanes_front_p", .lanes_chain_p = "fn_gdn_lanes_chain_p", .lanes_shift_p = "fn_gdn_lanes_shift_p", .lanes_roll_p = "fn_gdn_lanes_roll_p", .lanes_norm = "fn_gdn_lanes_norm", .lanes_norm_p = "fn_gdn_lanes_norm_p" };
         return @field(names, field) ++ suffix;
     }
 
@@ -29,7 +48,35 @@ pub const Gdn = struct {
         var g: Gdn = undefined;
         inline for (@typeInfo(Gdn).@"struct".field_names) |name| @field(g, name) = try m.function(symbol(name, suffix));
         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
+        try g.chain_tpr_short.allowDynamicShared(chain_tpr_smem);
+        try g.chain_chunk.allowDynamicShared(chain_chunk_smem);
         try g.fused.allowDynamicShared(gdn_fused_smem);
+        return g;
+    }
+};
+
+/// Optimized TP2 (`_h8`) DeltaNet kernels (`flashnext_gdn_opt_*.cuh`).
+pub const GdnB3 = struct {
+    front_h8: cuda.Function,
+    norm_h8: cuda.Function,
+    chunk_gram_h8: cuda.Function,
+    chunk_scan_v4: cuda.Function,
+    chunk_scan_kh_k2: cuda.Function,
+
+    fn load(m: cuda.Module) !GdnB3 {
+        const g: GdnB3 = .{
+            .front_h8 = try m.function("fn_gdn_front_h8_opt"),
+            .norm_h8 = try m.function("fn_gdn_norm_h8_opt"),
+            .chunk_gram_h8 = try m.function("fn_gdn_chunk_gram_h8"),
+            .chunk_scan_v4 = try m.function("fn_gdn_chunk_scan_v4_2w"),
+            .chunk_scan_kh_k2 = try m.function("fn_gdn_chunk_scan_khead_v8_k2"),
+        };
+        try g.chunk_gram_h8.allowDynamicShared(state.gdn_b3_gram_smem);
+        try g.chunk_gram_h8.setAttribute(.preferred_shared_memory_carveout, 100);
+        try g.chunk_scan_v4.allowDynamicShared(state.gdn_b3_v4_smem);
+        try g.chunk_scan_v4.setAttribute(.preferred_shared_memory_carveout, 100);
+        try g.chunk_scan_kh_k2.allowDynamicShared(state.gdn_b3_kh_smem);
+        try g.chunk_scan_kh_k2.setAttribute(.preferred_shared_memory_carveout, 100);
         return g;
     }
 };
@@ -88,24 +135,38 @@ pub const Kernels = struct {
     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
     gdn: Gdn,
     gdn_h8: Gdn,
+    /// Optimized TP2 (`_h8`) GDN front, norm, and 2-stage chunked scan kernels.
+    gdn_b3: GdnB3 = undefined,
+    /// The device's SMs: fn_gdn_chain_tpr's ranges, one an SM (cuda_batch_state.chainTpr).
+    sms: u32,
     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
     front_log: cuda.Function,
     chain_late: cuda.Function,
-    /// A shared pass's lanes in one launch a DeltaNet step (TF_FLASHNEXT_GDN_LANES).
-    lanes_keep: cuda.Function,
-    lanes_front: cuda.Function,
-    lanes_chain: cuda.Function,
-    lanes_shift: cuda.Function,
+    /// A shared pass's gated norm carrying every lane's window step and keep (TF_FLASHNEXT_GDN_NORM_SHIFT, whole heads;
+    lanes_norm: cuda.Function,
+    /// A lone pass's gated norm carrying its window step and keep copies (TF_FLASHNEXT_GDN_NORM_SHIFT, whole heads).
+    norm_shift: cuda.Function,
     /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
     late_roll: cuda.Function,
     sum: cuda.Function,
     moe_sum: cuda.Function,
+    moe_sum_masked: cuda.Function,
     copy_cols: cuda.Function,
     ep_picks: cuda.Function,
+    /// A rank's picks of every second expert (FITQ at two cards: even ids on rank 0, odd on rank 1).
+    ep_picks_strided: cuda.Function,
     shift: cuda.Function,
     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
     select: cuda.Function,
+    select_fast: cuda.Function,
     select_lanes: cuda.Function,
+    /// Layer 2's n-gram rows from each row's token and history on the card (cuda_ple_device.zig).
+    ngram_rows: cuda.Function,
+    /// Batched PLE conv and tail shift over device-staged lanes for reusable shared verify graphs.
+    ple_conv_lanes: cuda.Function,
+    ple_shift_lanes: cuda.Function,
+    /// A FITQ folder's kernels, uploads and planned tables (owned by the engine); null: no FITQ projection.
+    fitq: ?*@import("cuda_fitq_proj.zig").Kit = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -115,6 +176,7 @@ pub const Kernels = struct {
         k.forms = Forms.resolve();
         k.tfq3 = null;
         k.expert_tile = null;
+        k.fitq = null;
         k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
         errdefer k.qmm.unload();
         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -142,19 +204,25 @@ pub const Kernels = struct {
         errdefer if (k.expert_tile) |*tile| tile.unload();
         k.sum = try k.batch.function("fn_sum_slices");
         k.moe_sum = try k.batch.function("fn_moe_sum");
+        k.moe_sum_masked = try k.batch.function("fn_moe_sum_masked");
         k.copy_cols = try k.batch.function("fn_copy_cols");
         k.ep_picks = try k.batch.function("fn_ep_picks");
+        k.ep_picks_strided = try k.batch.function("fn_ep_picks_strided");
         k.shift = try k.batch.function("fn_shift_window");
         k.select = try k.batch.function("fn_qsa_select");
+        k.select_fast = try k.batch.function("fn_qsa_select_fast");
         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
+        k.ngram_rows = try k.batch.function("fn_ngram_rows");
+        k.ple_conv_lanes = try k.batch.function("fn_ple_conv_lanes");
+        k.ple_shift_lanes = try k.batch.function("fn_ple_shift_lanes");
         k.gdn = try Gdn.load(k.batch, "");
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+        k.gdn_b3 = try GdnB3.load(k.batch);
+        k.sms = @intCast(sms);
         k.front_log = try k.batch.function("fn_gdn_front_log");
         k.chain_late = try k.batch.function("fn_gdn_rows_late");
-        k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
-        k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
-        k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
-        k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
+        k.lanes_norm = try k.batch.function("fn_gdn_lanes_norm");
+        k.norm_shift = try k.batch.function("fn_gdn_norm_shift");
         k.late_roll = try k.batch.function("fn_late_roll");
         return k;
     }
@@ -185,6 +253,11 @@ pub const Kernels = struct {
         k.tfq3 = tk_mod;
     }
 
+    /// nativeMatmul(.f32) leaving the K slices in `part` for a reduce_kernel-order consumer, or 1 with the rows in y.
+    pub fn nativeSlices(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64) !usize {
+        return try k.native_lane.matmulSlices(s, x, ldx, m, w, y, part);
+    }
+
     pub fn deinit(k: *Kernels) void {
         if (k.tfq3) |*t| t.unload();
         if (k.expert_tile) |*tile| tile.unload();
@@ -199,8 +272,8 @@ pub const Kernels = struct {
     }
 };
 
-test "a split layer's DeltaNet launches, the rollback replay's front and chain too, take the _h8 twins; a whole one today's" {
-    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8" };
+test "a split layer's DeltaNet launches, the rollback replay's front and chain and the lanes' steps too, take the _h8 twins; a whole one today's" {
+    const want = [_][:0]const u8{ "fn_gdn_front_h8", "fn_gdn_rows_h8", "fn_gdn_rows_to_h8", "fn_gdn_chain_tpr_h8", "fn_gdn_chain_tpr_short_h8", "fn_gdn_chain_chunk_h8", "fn_gdn_fused_h8", "fn_gdn_norm_h8", "fn_gdn_lanes_keep_h8", "fn_gdn_lanes_front_h8", "fn_gdn_lanes_chain_h8", "fn_gdn_lanes_shift_h8", "fn_gdn_lanes_keep_p_h8", "fn_gdn_lanes_front_p_h8", "fn_gdn_lanes_chain_p_h8", "fn_gdn_lanes_shift_p_h8", "fn_gdn_lanes_roll_p_h8", "fn_gdn_lanes_norm_h8", "fn_gdn_lanes_norm_p_h8" };
     const names = @typeInfo(Gdn).@"struct".field_names;
     inline for (names, want) |field, name| {
         try std.testing.expectEqualStrings(name, Gdn.symbol(field, "_h8"));

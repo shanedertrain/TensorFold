@@ -1,4 +1,4 @@
-//! embed_rows.cu's token rows for every CUDA family: MLX affine (2 to 6 or 8 bits, a bf16 scale) or bf16 tables.
+//! embed_rows.cu's token rows: MLX affine, bf16, or FITQ 1.0 rows (int8row, packedrow).
 const std = @import("std");
 const kernels = @import("kernels.zig");
 const module = @import("module.zig");
@@ -18,6 +18,8 @@ pub const EmbedRows = struct {
     affine4_fn: Function,
     bf16_fn: Function,
     bf16_copies_fn: Function,
+    int8row_copies_fn: Function,
+    coded_copies_fn: Function,
     affine_fn: Function,
     tiles4_fn: Function,
 
@@ -25,7 +27,7 @@ pub const EmbedRows = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.embed_rows);
         errdefer mod.unload();
-        return .{ .mod = mod, .affine4_fn = try mod.function("tf_embed_rows_affine4"), .bf16_fn = try mod.function("tf_embed_rows_bf16"), .bf16_copies_fn = try mod.function("tf_embed_rows_bf16_copies"), .affine_fn = try mod.function("tf_embed_rows_affine"), .tiles4_fn = try mod.function("tf_embed_rows_tiles4") };
+        return .{ .mod = mod, .affine4_fn = try mod.function("tf_embed_rows_affine4"), .bf16_fn = try mod.function("tf_embed_rows_bf16"), .bf16_copies_fn = try mod.function("tf_embed_rows_bf16_copies"), .int8row_copies_fn = try mod.function("tf_embed_rows_int8row_copies"), .coded_copies_fn = try mod.function("tf_embed_rows_coded_copies"), .affine_fn = try mod.function("tf_embed_rows_affine"), .tiles4_fn = try mod.function("tf_embed_rows_tiles4") };
     }
 
     pub fn unload(g: *EmbedRows) void {
@@ -97,5 +99,33 @@ pub const EmbedRows = struct {
         for ([_]u64{ ids, w, out }) |v| a.add(v);
         for ([_]usize{ d, copies }) |v| a.add(@as(i32, @intCast(v)));
         try launch_.launch(g.bf16_copies_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((d / 8 + threads - 1) / threads), .z = 1 }, .block = .{ .x = threads } }, s, &a);
+    }
+
+    /// FITQ 1.0 int8row rows widened into out [rows, copies, d]: u u8 [vocab, d], scale fp16 [vocab] (SPEC §5.3).
+    pub fn int8RowCopies(g: *const EmbedRows, s: Stream, ids: u64, u: u64, scale: u64, out: u64, rows: usize, d: usize, copies: usize) !void {
+        if (d == 0 or d % 8 != 0 or d > std.math.maxInt(i32) or copies == 0 or copies > std.math.maxInt(i32) or
+            rows > std.math.maxInt(u32) or out % 16 != 0 or u % 8 != 0 or scale % 2 != 0) return error.RowShape;
+        if (rows == 0) return;
+        var a: launch_.Args = .{};
+        for ([_]u64{ ids, u, scale, out }) |v| a.add(v);
+        for ([_]usize{ d, copies }) |v| a.add(@as(i32, @intCast(v)));
+        try launch_.launch(g.int8row_copies_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((d / 8 + threads - 1) / threads), .z = 1 }, .block = .{ .x = threads } }, s, &a);
+    }
+
+    /// FITQ 1.0 packedrow code descriptor matching embed_coded.cuh (`code` = core.fitq.Code 0..6).
+    pub const Coded = struct { code: u32, V: u32, L: u32, kS: u32, W: u32, centre: f32, unit: f32 };
+
+    /// FITQ 1.0 packedrow rows widened into out [rows, copies, d] (SPEC §5.6).
+    pub fn codedRowCopies(g: *const EmbedRows, s: Stream, ids: u64, streams: u64, scale: u64, out: u64, rows: usize, d: usize, copies: usize, c: Coded) !void {
+        if (d == 0 or d % 16 != 0 or d > std.math.maxInt(i32) or copies == 0 or copies > std.math.maxInt(i32) or c.V != 4 or
+            rows > std.math.maxInt(u32) or out % 16 != 0 or streams % 4 != 0 or scale % 2 != 0) return error.RowShape;
+        if (rows == 0) return;
+        var a: launch_.Args = .{};
+        for ([_]u64{ ids, streams, scale, out }) |v| a.add(v);
+        for ([_]usize{ d, copies, c.code, c.V, c.L, c.kS, c.W }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(c.centre);
+        a.add(c.unit);
+        const steps = d / c.V;
+        try launch_.launch(g.coded_copies_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((steps + threads - 1) / threads), .z = 1 }, .block = .{ .x = threads } }, s, &a);
     }
 };

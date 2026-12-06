@@ -70,7 +70,7 @@ pub const Rows = struct {
 
     /// Every row of `ids` from seq.fed one fused decode step; the last row's scores land in seq.logits.
     pub fn predict(r: *Rows, e: *prompt.Engine, comptime Tri: type, tri: Tri, seq: *prompt.Seq, ids: []const u32) !void {
-        if (e.table.dense or e.head_q.native != null) return error.UnsupportedQuantization;
+        if (!reads(e.table.kind != .affine4, e.head_q.native != null, e.fitq != null)) return error.UnsupportedQuantization;
         if (ids.len == 0 or seq.fed + ids.len > seq.cap) return error.UnexpectedTensor;
         // dense attention only: the reference stops where the indexer would start choosing
         if (seq.fed + ids.len > weights.dense_nch * 512) return error.UnexpectedTensor;
@@ -83,6 +83,18 @@ pub const Rows = struct {
         seq.fed += ids.len;
     }
 };
+
+/// Whether the row reference reads the engine's weights: MLX affine alone; bf16/int8 tables, dense or FITQ heads: no.
+pub fn reads(table_not_affine: bool, head_native: bool, fitq: bool) bool {
+    return !(table_not_affine or head_native or fitq);
+}
+
+test "Flash Next rows: the row reference refuses a FITQ or dense folder" {
+    try std.testing.expect(reads(false, false, false));
+    try std.testing.expect(!reads(false, false, true));
+    try std.testing.expect(!reads(true, false, false));
+    try std.testing.expect(!reads(false, true, false));
+}
 
 const Pass = struct {
     gpa: std.mem.Allocator,

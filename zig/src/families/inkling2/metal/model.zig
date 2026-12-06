@@ -14,6 +14,7 @@ const dense_file = @import("dense.zig");
 const tree = @import("tree.zig");
 const sample_file = @import("sample.zig");
 const ink2_tfq3 = @import("tfq3.zig");
+const fitq_w = @import("fitq_weights.zig");
 
 pub const Tensor = ck.Tensor;
 pub const DynamicConv = struct { static_w: Tensor, projection: Tensor };
@@ -231,6 +232,7 @@ pub const Model = struct {
     queue: mtl.Queue,
     config: cfg.Config,
     checkpoint: ck.Checkpoint,
+    fitq: ?*fitq_w.State = null,
     weights: Weights,
     weight_plan: layer_plan.Plan,
     attention: attention.Kernels,
@@ -252,11 +254,6 @@ pub const Model = struct {
     tfq3_bufs: std.ArrayList(mtl.Buffer) = .empty,
     tfq3_pipes: ?ink2_tfq3.Pipelines = null,
     tfq3_bytes: usize = 0,
-
-    pub fn residentBytes(m: *const Model) usize {
-        const xrot: usize = if (m.tfq3_pipes != null) ink2_tfq3.xrot_bytes else 0;
-        return m.checkpoint.residentBytes() + m.tfq3_bytes + xrot;
-    }
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
         const pool = mtl.objc.Pool.push();
@@ -280,6 +277,7 @@ pub const Model = struct {
         errdefer m.queue.deinit();
         m.checkpoint = ck.Checkpoint.init(gpa);
         errdefer m.checkpoint.deinit();
+        m.fitq = null;
         m.tfq3_tables = null;
         m.tfq4_tables = null;
         m.tfq3_maps = .empty;
@@ -292,16 +290,14 @@ pub const Model = struct {
             for (m.tfq3_maps.items) |map| map.deinit();
             m.tfq3_maps.deinit(m.gpa);
         }
-        const files = try shards.shardFiles(gpa, io, dir);
-        defer shards.freeShardFiles(gpa, files);
-
-        // Mini uses TFQ3/TFQ4 when tables + layer_NN.tffpw exist, else NVFP4 for layers 0-19 and MXFP8 for 20-23.
+        const is_fitq = try @import("core").fitq.present(io, dir);
+        // Mini uses FITQ when model.fitq exists, TFQ3/TFQ4 when tables + layer_NN.tffpw exist, else NVFP4/MXFP8.
         var precisions: [24]layer_plan.Precision = undefined;
         var has_tfq3 = false;
-        const has_tables = ink2_tfq3.hasTables(dir);
-        const has_tables4 = ink2_tfq3.hasTables4(dir);
+        const has_tables = !is_fitq and ink2_tfq3.hasTables(dir);
+        const has_tables4 = !is_fitq and ink2_tfq3.hasTables4(dir);
         for (&precisions, 0..) |*p, i| {
-            if (ink2_tfq3.hasLayer(dir, i)) {
+            if (!is_fitq and ink2_tfq3.hasLayer(dir, i)) {
                 if (!has_tables and !has_tables4) return error.MissingTfq3Tables;
                 p.* = .tfq3;
                 has_tfq3 = true;
@@ -311,14 +307,23 @@ pub const Model = struct {
         }
         m.weight_plan = try layer_plan.build(&m.config.text, &precisions);
         if (m.weight_plan.n_visits != 48) return error.UnsupportedInkling2Loop;
-        for (files) |path| try m.checkpoint.addFileSelected(m.device, path, "", "model.llm.");
-        if (has_tfq3) {
-            if (has_tables) {
-                m.tfq3_tables = try ink2_tfq3.loadTables(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
+        if (is_fitq) {
+            const loaded = try fitq_w.load(gpa, io, m.device, dir, &m.config, &m.weight_plan);
+            m.weights = loaded.weights;
+            m.fitq = loaded.state;
+        } else {
+            const files = try shards.shardFiles(gpa, io, dir);
+            defer shards.freeShardFiles(gpa, files);
+            for (files) |path| try m.checkpoint.addFileSelected(m.device, path, "", "model.llm.");
+            if (has_tfq3) {
+                if (has_tables) {
+                    m.tfq3_tables = try ink2_tfq3.loadTables(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
+                }
+                m.tfq4_tables = try ink2_tfq3.loadTables4Optional(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
             }
-            m.tfq4_tables = try ink2_tfq3.loadTables4Optional(gpa, m.device, &m.tfq3_bufs, &m.tfq3_maps, &m.tfq3_bytes, dir);
+            m.weights = try loadWeights(m, dir);
         }
-        m.weights = try loadWeights(m, dir);
+        errdefer if (m.fitq) |fq| fq.deinit();
         try initPipelines(m);
         return m;
     }
@@ -384,6 +389,11 @@ pub const Model = struct {
         if (has_tfq3) m.tfq3_pipes = try ink2_tfq3.Pipelines.load(m.device);
     }
 
+    pub fn residentBytes(m: *const Model) u64 {
+        const xrot: usize = if (m.tfq3_pipes != null) ink2_tfq3.xrot_bytes else 0;
+        return if (m.fitq) |fq| fq.residentBytes() else m.checkpoint.residentBytes() + m.tfq3_bytes + xrot;
+    }
+
     pub fn deinit(m: *Model) void {
         if (m.tfq3_pipes) |*p| p.deinit();
         m.sample.deinit();
@@ -397,6 +407,7 @@ pub const Model = struct {
         m.experts.deinit();
         m.glue.deinit();
         m.attention.deinit();
+        if (m.fitq) |fq| fq.deinit();
         m.checkpoint.deinit();
         for (m.tfq3_bufs.items) |b| b.deinit();
         m.tfq3_bufs.deinit(m.gpa);

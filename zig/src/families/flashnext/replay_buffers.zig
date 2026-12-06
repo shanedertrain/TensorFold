@@ -128,7 +128,7 @@ pub const Select = struct {
             try s.catchLayer(r, L, m.t.eps, m.t.log2base, upto, k);
             k += 1;
         };
-        try s.catchLayer(r, &m.mtp, m.t.eps, m.t.log2base, upto, k);
+        if (m.hasMtp()) try s.catchLayer(r, &m.mtp, m.t.eps, m.t.log2base, upto, k);
     }
 
     /// One layer's catch-up, its first block in slot k (the GPU reads it when it runs the dispatch).
@@ -239,6 +239,8 @@ pub const GSelect = struct {
     }
 };
 
+const fitq_seam = @import("fitq_seam.zig");
+
 /// A pack hyper-connection; `w`: the down and up widths when not 6/32; `rows`: on the per-row kernels (rows_load.zig).
 pub const Hc = struct {
     scale: Buf,
@@ -250,6 +252,7 @@ pub const Hc = struct {
     ub: Buf,
     w: ?[2][2]usize = null,
     rows: ?*rows_load.rows_w.Shared = null,
+    fitq: ?*const fitq_seam.Hc = null, // a FITQ file's hyper-connection (the MLX fields unused)
 };
 pub const Lane = lane_w.Lane; // the recorded 6/32 pair, or runs at other widths
 pub const Layer = struct {
@@ -277,6 +280,7 @@ pub const Layer = struct {
     pool: Buf = undefined,
     pooled: Buf = undefined, // the indexer's pooled block keys [capacity / 4, 128]
     pooled_n: usize = 0,
+    fitq_ex: ?*const fitq_seam.Experts = null, // a FITQ file's routed and shared experts (`ex` unused)
 };
 
 pub const hcOf = variants.hcOf;
@@ -298,6 +302,7 @@ pub const Ple = struct {
     offsets: [16]i64,
     w: ?[2]usize = null, // the n-gram tables' width when not 6/32
     scale: ?ple_scale.Scale = null, // the n-gram tables' weight_scale when not 1
+    fitq: ?*const fitq_seam.Table = null, // a FITQ file's n-gram rows, read by the CPU (`tables` unused)
 };
 
 /// Every intermediate a window of up to MAXR rows writes, and the per-window values the kernels read.
@@ -406,6 +411,7 @@ pub const Mtp = struct {
     ex: [18]Buf,
     xw: ?variants.Experts = null,
     tfq3: ?@import("tfq3.zig").Layer = null,
+    fitq_ex: ?*const fitq_seam.Experts = null, // a FITQ file's drafting-layer experts (`ex` unused)
     keys: Buf,
     vals: Buf,
     raw: Buf,

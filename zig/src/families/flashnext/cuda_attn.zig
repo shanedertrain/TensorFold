@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const core = @import("core");
 const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
+const Store = @import("cuda_store.zig").Store;
 
 const dims: usize = 2560;
 const q_heads: usize = 24;
@@ -104,25 +105,13 @@ fn gap(got: []const u16, want: []const u16) Gap {
     return .{ .off = off, .steps = steps, .at = at };
 }
 
-fn shardPath(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26));
-    defer gpa.free(text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
-    defer parsed.deinit();
-    const map = try core.safetensors.index.weightMap(parsed.value);
-    const file = map.get(prefix ++ "q_proj.weight") orelse return error.MissingTensor;
-    return std.fs.path.join(gpa, &.{ dir, file.string });
-}
-
 const Triple = struct { w: core.safetensors.Tensor, s: core.safetensors.Tensor, b: core.safetensors.Tensor };
 
-fn triple(file: *const core.safetensors.File, name: []const u8, rows: usize, k8: usize) !Triple {
+fn triple(store: *Store, name: []const u8, rows: usize, k8: usize) !Triple {
     var buf: [180]u8 = undefined;
-    const w = file.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse return error.MissingTensor;
-    const s = file.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{name})) orelse return error.MissingTensor;
-    const b = file.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{name})) orelse return error.MissingTensor;
+    const w = try store.hold(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}));
+    const s = try store.hold(try std.fmt.bufPrint(&buf, "{s}.scales", .{name}));
+    const b = try store.hold(try std.fmt.bufPrint(&buf, "{s}.biases", .{name}));
     if (!w.is(.u32, &.{ rows, k8 }) or !s.is(.bf16, &.{ rows, k8 / 4 }) or !b.is(.bf16, &.{ rows, k8 / 4 })) return error.UnexpectedTensor;
     return .{ .w = w, .s = s, .b = b };
 }
@@ -187,10 +176,8 @@ fn gatesOf(pa: []const u16, out: []u16) void {
 
 /// The projection, prep, one-key attention, gate and output projection, against the host of the same mixed row.
 pub fn decode(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, io: std.Io, model_dir: []const u8, tri: Tri, mixed: u64, xs: u64) !u32 {
-    const path = try shardPath(gpa, io, model_dir);
-    defer gpa.free(path);
-    var file = try core.safetensors.File.open(gpa, io, path);
-    defer file.close(io);
+    var file = try Store.open(gpa, io, model_dir);
+    defer file.deinit();
     const parts = [_]Triple{
         try triple(&file, prefix ++ "q_proj", q_heads * 2 * head_dim, dims / 8),
         try triple(&file, prefix ++ "k_proj", kv_heads * head_dim, dims / 8),
@@ -198,9 +185,9 @@ pub fn decode(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver, 
         try triple(&file, prefix ++ "indexer.index_qk_proj", (index_heads + 1) * index_dim, dims / 8),
     };
     const out_w = try triple(&file, prefix ++ "o_proj", dims, out_k / 8);
-    const qn = file.get(prefix ++ "q_norm.weight") orelse return error.MissingTensor;
-    const kn = file.get(prefix ++ "k_norm.weight") orelse return error.MissingTensor;
-    const iqn = file.get(prefix ++ "indexer.q_layernorm.weight") orelse return error.MissingTensor;
+    const qn = try file.hold(prefix ++ "q_norm.weight");
+    const kn = try file.hold(prefix ++ "k_norm.weight");
+    const iqn = try file.hold(prefix ++ "indexer.q_layernorm.weight");
     if (!qn.is(.bf16, &.{head_dim}) or !kn.is(.bf16, &.{head_dim}) or !iqn.is(.bf16, &.{index_dim})) return error.UnexpectedTensor;
     if (proj_n != 13952) return error.UnexpectedTensor;
 

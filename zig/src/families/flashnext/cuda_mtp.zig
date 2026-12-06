@@ -10,6 +10,7 @@ const prompt = @import("cuda_prompt.zig");
 const gdn = @import("cuda_gdn.zig");
 const engine_widths = @import("cuda_widths.zig");
 const mtp_bytes = @import("cuda_mtp_bytes.zig");
+const fitq_load = @import("cuda_fitq_load.zig");
 
 const dims = wt.dims;
 const streams = wt.streams;
@@ -134,7 +135,7 @@ pub fn probeWidths(rows: *[max_rows]usize) usize {
 }
 
 /// A drafting round's rows at most: a shared verify's (TF_FLASHNEXT_WINDOW_ROWS lowers it; 0: each alone).
-pub const round_rows: usize = 64;
+pub const round_rows: usize = 128;
 /// qmm.split_for(2560, 2560): fc_embedding and fc_hidden sum K in four slices, in order.
 pub const fc_sk: usize = 4;
 /// Head rows one launch takes at most (a prompt's rows go through in pieces).
@@ -200,6 +201,8 @@ pub fn drawRow(gpa: std.mem.Allocator, row: []const u16, ids: ?[]const u32, posi
     if (s.temperature <= 0) return @intCast(id(ids, argmaxRow(row)));
     const n = row.len;
     const k = if (s.top_k == 0 or s.top_k >= n) n else @as(usize, s.top_k);
+    // a top_p cut over every column: the full sort's order counted from the bf16 keys (lanes.sampling_wide)
+    if (k == n) if (try lanes.sampling_wide.choose(gpa, row, if (ids) |m| m[0..n] else null, position, s)) |token| return @intCast(token);
     const vals = try gpa.alloc(f64, k);
     defer gpa.free(vals);
     const keys = try gpa.alloc(u64, k);
@@ -256,113 +259,140 @@ pub fn drawPick(gpa: std.mem.Allocator, row: []const u16, ids: []const u32, lse:
 
 pub const Head = struct {
     gpa: std.mem.Allocator,
+    /// The engine whose store, kits and (FITQ) head this one shares.
+    e: *prompt.Engine,
     norm_e: cuda.DeviceBuffer, // [D] fp32
     norm_h: cuda.DeviceBuffer, // [S D] fp32
     fc_e: Q4,
     fc_h: Q4,
     layer: load.Layer,
     mixer: HcW,
-    /// lm_head's rows at `ids`, in their order.
+    /// lm_head's rows at `ids`, in their order; a FITQ engine's own head (every id), borrowed (`shared`).
     draft: Q4,
+    shared: bool,
     ids: []const u32,
     artifact: proposal.Artifact,
     service: lanes.proposal_head.Service,
     module: cuda.Module,
     best_fn: cuda.Function,
-    /// fn_row_best_max and fn_row_best_sum: fn_row_best's passes over 32 blocks a row (best and split_bytes scratch).
-    split_fns: [2]cuda.Function,
-    split: ?cuda.DeviceBuffer,
+    /// fn_row_best_max then fn_row_best_sum, the same bytes as best_fn over several CTAs a row (splitParts: when).
+    best_split: ?[2]cuda.Function,
     draw_batch: @import("cuda_draw_batch.zig").Batch,
     topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
+    /// The MTP layer's own weights (norms, fc, mixer, layer) are on the device; false: the head only draws (--drafter).
+    weights: bool,
 
-    pub fn init(
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        driver: *cuda.Driver,
-        stream: *cuda.Stream,
-        dir: []const u8,
-        main: engine_widths.Widths,
-    ) !*Head {
+    /// The head from the engine's open store (no second open of the folder) through its kits; FITQ records via uploads.
+    pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, e: *prompt.Engine, weights: bool) !*Head {
         const batch_on = try @import("cuda_draw_batch.zig").enabled();
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+        const store = &e.store;
+        // what the head read leaves as the trunk's load left it: no stage, borrowed plane or open shard while serving
+        defer store.loaded();
+        defer if (e.fitq) |k| k.up.dropStage();
+        var buf: [160]u8 = undefined;
+        if (weights and e.fitq != null) try fitq_load.admitHead(store, &buf);
         const h = try gpa.create(Head);
         errdefer gpa.destroy(h);
         h.gpa = gpa;
-        var store = try wt.Store.open(gpa, io, dir);
-        defer store.deinit();
-        try store.detectNorms();
-        var buf: [120]u8 = undefined;
-        const ne = try store.normScale(gpa, try store.tensor("language_model.mtp.pre_fc_norm_embedding.weight"));
+        h.e = e;
+        h.weights = weights;
+        if (weights) try h.loadWeights(driver, stream);
+        errdefer if (weights) h.freeWeights();
+        // a FITQ folder drafts with the trunk's head over every id (no draft rows to extract or upload)
+        h.shared = e.fitq != null;
+        if (h.shared) {
+            const ids = try gpa.alloc(u32, vocab);
+            defer gpa.free(ids);
+            for (ids, 0..) |*id, i| id.* = @intCast(i);
+            h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = "fitq", .group = 0, .scale_recipe = "the trunk's head, shared" });
+            errdefer h.artifact.deinit();
+            h.ids = h.artifact.ids();
+            h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
+            h.draft = e.head_q;
+        } else {
+            const ids = try draftIds(gpa);
+            defer gpa.free(ids);
+            const head_load = @import("cuda_mtp_load.zig");
+            const role = try head_load.mode();
+            const head_t = try store.tensor("language_model.lm_head.weight");
+            const dense_head = head_t.dtype == .bf16 or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
+            h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = if (dense_head) "bf16" else "affine4", .group = if (dense_head) 0 else 32, .scale_recipe = if (dense_head) @tagName(role) else "stored affine4 group32" });
+            errdefer h.artifact.deinit();
+            h.ids = h.artifact.ids();
+            h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
+            h.draft = try head_load.draft(gpa, driver, store, &h.artifact, role);
+        }
+        errdefer h.artifact.deinit();
+        errdefer if (!h.shared) h.draft.free();
+        h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
+        errdefer h.module.unload();
+        h.best_fn = try h.module.function("fn_row_best");
+        h.best_split = .{ try h.module.function("fn_row_best_max"), try h.module.function("fn_row_best_sum") };
+        h.topk_fn = try h.module.function("fn_row_topk");
+        h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, h.ids.len);
+        errdefer h.draw_batch.deinit(gpa);
+        if (weights) try e.planHead(.{ .layer = &h.layer, .mixer = h.mixer, .fc_e = h.fc_e, .fc_h = h.fc_h });
+        return h;
+    }
+
+    /// The MTP layer's norms, fc projections, mixer and decoder layer onto the device.
+    fn loadWeights(h: *Head, driver: *cuda.Driver, stream: *cuda.Stream) !void {
+        const gpa = h.gpa;
+        const e = h.e;
+        const store = &e.store;
+        const ne = try store.normScale(gpa, try store.tensor(fitq_load.mtp_root ++ ".pre_fc_norm_embedding.weight"));
         defer gpa.free(ne);
-        const nh = try store.normScale(gpa, try store.tensor("language_model.mtp.pre_fc_norm_hidden.weight"));
+        const nh = try store.normScale(gpa, try store.tensor(fitq_load.mtp_root ++ ".pre_fc_norm_hidden.weight"));
         defer gpa.free(nh);
         if (ne.len != dims or nh.len != wide) return error.UnexpectedTensor;
         h.norm_e = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(ne));
         errdefer h.norm_e.free();
         h.norm_h = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(nh));
         errdefer h.norm_h.free();
-        h.fc_e = try fc(gpa, driver, &store, &buf, "language_model.mtp.fc_embedding");
+        h.fc_e = try fc(gpa, driver, e, fitq_load.mtp_fc[0]);
         errdefer h.fc_e.free();
-        h.fc_h = try fc(gpa, driver, &store, &buf, "language_model.mtp.fc_hidden");
+        h.fc_h = try fc(gpa, driver, e, fitq_load.mtp_fc[1]);
         errdefer h.fc_h.free();
-        h.mixer = try wt.loadHc(gpa, driver, &store, "language_model.mtp.hyper_connection_mixer", false);
+        h.mixer = if (e.fitq) |k| try fitq_load.hc(gpa, driver, &k.up, store, fitq_load.mtp_mixer, false) else try wt.loadHc(gpa, driver, store, fitq_load.mtp_mixer, false);
         errdefer h.mixer.free();
         {
             var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
             defer pack_mod.unload();
             const pack_fn = try pack_mod.function(wt.pack_symbol);
-            h.layer = try load.loadLayerAt(gpa, driver, stream, &store, pack_fn, "language_model.mtp.layers.0", false, false);
+            h.layer = try load.loadLayerAtKits(gpa, driver, stream, store, pack_fn, fitq_load.mtp_layer, e.fitq);
         }
         store.dropStaging(); // the head's experts are on the device
-        errdefer h.layer.free(gpa);
-        // the MTP layer: the main layers' top-k (config.json gives it none) and the shared width its own tensor has
-        if (h.layer.native_experts) |moe| if (engine_widths.mtp(main, moe.shared_width) == null) {
+        if (h.layer.native_experts) |moe| if (engine_widths.mtp(e.widths, moe.shared_width) == null) {
             std.log.err("flashnext: mtp.layers.0.mlp.shared_expert.gate_proj has {d} rows; neither the main layers' width nor the routed width", .{moe.shared_width});
+            h.layer.free(gpa);
             return error.UnexpectedTensor;
         };
-        const ids = try draftIds(gpa);
-        defer gpa.free(ids);
-        const head_load = @import("cuda_mtp_load.zig");
-        const role = try head_load.mode();
-        const head_t = try store.tensor("language_model.lm_head.weight");
-        const dense_head = head_t.dtype == .bf16 or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
-        h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = if (dense_head) "bf16" else "affine4", .group = if (dense_head) 0 else 32, .scale_recipe = if (dense_head) @tagName(role) else "stored affine4 group32" });
-        errdefer h.artifact.deinit();
-        h.ids = h.artifact.ids();
-        h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
-        h.draft = try head_load.draft(gpa, driver, &store, &h.artifact, role);
-        errdefer h.draft.free();
-        h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
-        errdefer h.module.unload();
-        h.best_fn = try h.module.function("fn_row_best");
-        h.split_fns = .{ try h.module.function("fn_row_best_max"), try h.module.function("fn_row_best_sum") };
-        const zeros = try gpa.alloc(u8, split_bytes);
-        defer gpa.free(zeros);
-        @memset(zeros, 0); // the per-row counters start, and are left, at 0
-        h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
-        errdefer h.split.?.free();
-        h.topk_fn = try h.module.function("fn_row_topk");
-        h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, h.ids.len);
-        return h;
     }
 
-    fn fc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, buf: []u8, name: []const u8) !Q4 {
-        _ = buf;
-        return @import("cuda_projection_load.zig").load(gpa, driver, store, name, dims, dims);
-    }
-
-    pub fn deinit(h: *Head) void {
-        h.draw_batch.deinit(h.gpa);
-        if (h.split) |*b| b.free();
-        h.module.unload();
-        h.draft.free();
-        h.artifact.deinit();
+    fn freeWeights(h: *Head) void {
         h.layer.free(h.gpa);
         h.mixer.free();
         h.fc_h.free();
         h.fc_e.free();
         h.norm_h.free();
         h.norm_e.free();
+    }
+
+    /// fc_embedding or fc_hidden ([D, D]) through the engine's FITQ uploads, else as stored.
+    fn fc(gpa: std.mem.Allocator, driver: *cuda.Driver, e: *prompt.Engine, role: fitq_load.Role) !Q4 {
+        if (e.fitq) |k| return fitq_load.load(gpa, &k.up, &e.store, fitq_load.mtp_root, role);
+        var buf: [80]u8 = undefined;
+        return @import("cuda_projection_load.zig").load(gpa, driver, &e.store, try std.fmt.bufPrint(&buf, "{s}{s}", .{ fitq_load.mtp_root, role.ms[0].name }), dims, dims);
+    }
+
+    pub fn deinit(h: *Head) void {
+        h.e.mtp_plan = null;
+        h.draw_batch.deinit(h.gpa);
+        h.module.unload();
+        if (!h.shared) h.draft.free();
+        h.artifact.deinit();
+        if (h.weights) h.freeWeights();
         h.gpa.destroy(h);
     }
 
@@ -373,6 +403,12 @@ pub const Head = struct {
 
     /// The BF16 legacy lane is the same qlinear owner; group-32 affine keeps its existing unqualified callback.
     pub fn project(h: *const Head, pass: anytype, input: u64, sums: u64, out: u64, rows: usize) !void {
+        if (h.draft.fitq != null) {
+            // a pass without the batched scratch's mixed rows (upstream's proposal host test) has no FITQ head to run
+            if (comptime !@hasField(@TypeOf(pass.s.*), "mixed")) return error.UnsupportedQuantization;
+            if (input != pass.s.mixed) return error.UnexpectedTensor;
+            return @import("cuda_fitq_pass.zig").head(pass, h.draft, out, rows);
+        }
         if (h.draft.native) |weight| {
             const view_: cuda.qlinear.proposal.Head = .{ .weight = .{ .bf16 = weight }, .role = .decode, .vocab = vocab, .logical = @intCast(h.ids.len), .stride = @intCast(h.ids.len), .ids = h.ids, .generation = h.artifact.fingerprint };
             return view_.project(.{ .lane = &pass.k.native_lane }, pass.stream, .{ .x = input, .sums = sums, .part = pass.s.native_part }, out, rows);
@@ -414,14 +450,17 @@ pub const Head = struct {
         try cuda.launch.launch(h.topk_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
     }
 
-    /// fn_row_best over `rows` rows of `v` scores `ld` apart into [rows, 4] fp32 at `out`; split up to round_rows rows.
+    /// fn_row_best over `rows` rows of `v` scores `ld` apart into [rows, 4] fp32 at `out`.
     pub fn best(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
-        if (h.split) |b| if (rows > 0 and rows <= round_rows) return h.bestSplit(stream, b.ptr, scores, v, ld, rows, out);
         var a: cuda.Args = .{};
         a.add(scores);
         a.add(cint(v));
         a.add(@as(c_longlong, @intCast(ld)));
         a.add(out);
+        if (h.best_split) |fs| if (splitParts(rows, v)) |parts| {
+            try cuda.launch.launch(fs[0], .{ .grid = .{ .x = @intCast(rows), .y = parts }, .block = .{ .x = 256 } }, stream, &a);
+            return cuda.launch.launch(fs[1], .{ .grid = .{ .x = @intCast(rows), .y = 16 }, .block = .{ .x = 64 } }, stream, &a);
+        };
         try cuda.launch.launch(h.best_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
     }
 };
@@ -432,160 +471,47 @@ pub const Format = mtp_bytes.Format;
 pub const Shared = mtp_bytes.Shared;
 pub const headBytes = mtp_bytes.headBytes;
 
+/// The max's CTAs a row where the split beat one CTA a row on a 170HX (V 154880 and 248320, rows 1-128), else null.
+pub fn splitParts(rows: usize, v: usize) ?u32 {
+    if (rows == 0 or v < 100_000 or v > 243 * 1024) return null;
+    const big = v >= 200_000;
+    if (rows <= 8) return 64;
+    if (rows <= 16) return 32;
+    if (rows <= 32) return 16;
+    if (rows <= 44) return 8;
+    if (rows <= @as(usize, if (big) 52 else 48)) return 4;
+    // past 74 rows fn_row_best takes a second wave (one 1024-thread CTA an SM at 40 registers, 74 SMs)
+    if (rows >= 75 and rows <= @as(usize, if (big) 128 else 104)) return 4;
+    return null;
+}
+
+test "Flash Next batch draws: fn_row_best's split bands stay inside the kernels' scratch (256 rows, 64 parts)" {
+    try std.testing.expectEqual(@as(?u32, 64), splitParts(1, 248_320));
+    try std.testing.expectEqual(@as(?u32, 8), splitParts(33, 154_880));
+    try std.testing.expectEqual(@as(?u32, 4), splitParts(52, 248_320));
+    try std.testing.expectEqual(@as(?u32, null), splitParts(52, 154_880));
+    try std.testing.expectEqual(@as(?u32, null), splitParts(74, 248_320));
+    try std.testing.expectEqual(@as(?u32, 4), splitParts(75, 154_880));
+    try std.testing.expectEqual(@as(?u32, null), splitParts(105, 154_880));
+    try std.testing.expectEqual(@as(?u32, 4), splitParts(128, 248_320));
+    try std.testing.expectEqual(@as(?u32, null), splitParts(129, 248_320));
+    try std.testing.expectEqual(@as(?u32, null), splitParts(8, 38_720));
+    for (1..300) |rows| for ([_]usize{ 38_720, 100_000, 154_880, 199_999, 200_000, 248_320, 248_832, 248_833 }) |v| {
+        if (splitParts(rows, v)) |parts| try std.testing.expect(rows <= 256 and parts >= 1 and parts <= 64);
+    };
+}
+
 pub const Pick = @import("cuda_mtp_draft.zig").Pick;
 pub const Chain = @import("cuda_mtp_draft.zig").Chain;
 pub const Draft = @import("cuda_mtp_draft.zig").Draft;
 pub const Ops = @import("cuda_mtp_ops.zig").Ops;
 pub const check = @import("cuda_mtp_check.zig").check;
 
-test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
-    const ids = try draftIds(std.testing.allocator);
-    defer std.testing.allocator.free(ids);
-    try std.testing.expectEqual(@as(usize, 79_591), ids.len);
-    for (ids[1..], ids[0 .. ids.len - 1]) |b, a| try std.testing.expect(b > a);
-}
-
-test "a keyed draw over the top-k columns is the draw over every column" {
-    const gpa = std.testing.allocator;
-    var row: [300]u16 = undefined;
-    var prng = std.Random.DefaultPrng.init(3);
-    for (&row) |*v| v.* = @as(u16, 0x3f00) + prng.random().int(u8); // values near 0.5..1, many ties
-    const all = struct {
-        fn draw(a: std.mem.Allocator, r: []const u16, position: u64, s: Sampling) !u64 {
-            const vals = try a.alloc(f64, r.len);
-            defer a.free(vals);
-            const ids = try a.alloc(u64, r.len);
-            defer a.free(ids);
-            for (vals, ids, r, 0..) |*v, *id, b, i| {
-                v.* = promote(b);
-                id.* = i;
-            }
-            return lanes.sampling.choose(a, vals, ids, position, s);
-        }
-    }.draw;
-    for (0..64) |position| {
-        const s: Sampling = .{ .seed = 11, .temperature = 1.0, .top_k = 20, .top_p = 0.95 };
-        try std.testing.expectEqual(try all(gpa, &row, position, s), try drawRow(gpa, &row, null, position, s));
-    }
-    try std.testing.expectEqual(@as(u32, @intCast(argmaxRow(&row))), try drawRow(gpa, &row, null, 0, null));
-}
-
-test "a drawn pick is the row's keyed draw with its probability under the row's log-sum-exp" {
-    const gpa = std.testing.allocator;
-    var row: [300]u16 = undefined;
-    var prng = std.Random.DefaultPrng.init(7);
-    for (&row) |*v| v.* = @as(u16, 0x3f00) + prng.random().int(u8);
-    var ids: [300]u32 = undefined;
-    for (&ids, 0..) |*t, i| t.* = @intCast(3 * i + 1); // a sorted map of columns to tokens, as the draft head's
-    var sum: f64 = 0;
-    for (row) |b| sum += @exp(@as(f64, promote(b)));
-    const lse: f32 = @floatCast(@log(sum));
-    for (0..32) |position| {
-        const s: Sampling = .{ .seed = 19, .temperature = 1.0, .top_k = 20, .top_p = 0.95 };
-        const got = try drawPick(gpa, &row, &ids, lse, position, s);
-        try std.testing.expectEqual(try drawRow(gpa, &row, &ids, position, s), got.token);
-        const col = (got.token - 1) / 3;
-        try std.testing.expectEqual(@exp(@as(f64, promote(row[col])) - @as(f64, lse)), got.prob);
-    }
-    const best = try drawPick(gpa, &row, &ids, lse, 0, null);
-    try std.testing.expectEqual(@as(u32, @intCast(3 * argmaxRow(&row) + 1)), best.token);
-    try std.testing.expect(best.prob > 0 and best.prob <= 1);
-}
-
-test "a masked row draws only allowed tokens, greedy the best of them" {
-    const gpa = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(5);
-    for (0..64) |position| {
-        var row: [300]u16 = undefined;
-        for (&row) |*v| v.* = @as(u16, 0x3f00) + prng.random().int(u8);
-        var bits: [10]u32 = @splat(0); // tokens 0..319: three allowed, the vocabulary's best usually not among them
-        const allowed = [_]u32{ 7, @intCast(64 + position), 299 };
-        for (allowed) |t| bits[t / 32] |= @as(u32, 1) << @intCast(t % 32);
-        var best: u32 = allowed[0];
-        for (allowed) |t| if (promote(row[t]) > promote(row[best]) or (promote(row[t]) == promote(row[best]) and t < best)) {
-            best = t;
-        };
-        maskRow(&row, &bits);
-        try std.testing.expectEqual(best, try drawRow(gpa, &row, null, position, null));
-        const s: Sampling = .{ .seed = 11, .temperature = 1.0, .top_k = 20, .top_p = 0.95 };
-        const t = try drawRow(gpa, &row, null, position, s);
-        try std.testing.expect(std.mem.indexOfScalar(u32, &allowed, t) != null);
-    }
-}
-
-test "draft chains fit one verify window while the default stays six" {
-    try std.testing.expectEqual(@as(usize, 16), max_chain + 1);
-    try std.testing.expectEqual(@as(usize, 48), max_rows);
-    try std.testing.expectEqual(@as(usize, 32), base_rows);
-    try std.testing.expect(max_chain + 1 <= base_rows and base_rows < max_rows and max_rows <= round_rows);
-    try std.testing.expectEqual(@as(usize, 6), default_depth);
-    try std.testing.expect(default_depth <= max_chain);
-}
-
-test "the served copy window widens only to a width the boot check proved past the shipped rows" {
-    // the widest window is the pending-row log's own rows: a wider one overwrites the kept rows its rollback needs
-    try std.testing.expectEqual(@as(usize, 48), max_rows);
-    defer {
-        served_rows = base_rows;
-        buffer_rows = base_rows;
-    }
-    // a load whose check runs holds every width the check can prove; with the switch off, the shipped rows
-    try std.testing.expectEqual(max_rows, bufferWidth(true));
-    try std.testing.expectEqual(base_rows, bufferWidth(false));
-    sizeWindow(true);
-    const Case = struct { check: bool, proved: ?usize, want: usize };
-    for ([_]Case{
-        .{ .check = false, .proved = null, .want = base_rows },
-        .{ .check = false, .proved = 48, .want = base_rows },
-        .{ .check = true, .proved = null, .want = base_rows },
-        .{ .check = true, .proved = base_rows, .want = base_rows },
-        .{ .check = true, .proved = 40, .want = 40 },
-        .{ .check = true, .proved = max_rows, .want = max_rows },
-        .{ .check = true, .proved = 8, .want = base_rows },
-    }) |c| try std.testing.expectEqual(c.want, servedWidth(c.check, c.proved));
-    serveWindow(true, 40);
-    try std.testing.expectEqual(@as(usize, 40), window());
-    serveWindow(false, 40);
-    try std.testing.expectEqual(base_rows, window());
-    serveWindow(true, null);
-    try std.testing.expectEqual(base_rows, window());
-    // no proved width is served past the rows the load's buffers hold
-    sizeWindow(false);
-    try std.testing.expectEqual(base_rows, servedWidth(true, max_rows));
-}
-
-test "the boot check's sweep is served every width a window holds, so its own verify accepts each" {
-    defer {
-        served_rows = base_rows;
-        buffer_rows = base_rows;
-    }
-    // a load whose check runs sizes its buffers for the sweep and serves the shipped width until the sweep ends
-    sizeWindow(true);
-    serveWindow(false, null);
-    try std.testing.expectEqual(base_rows, window());
-    try std.testing.expect(rowsOk(1) and rowsOk(base_rows) and !rowsOk(0));
-    // there the engine's verify refuses the 33rd row, the deadlock the sweep met
-    try std.testing.expect(!rowsOk(base_rows + 1));
-    var widths: [max_rows]usize = undefined;
-    const n = probeWidths(&widths);
-    try std.testing.expectEqual(max_rows, n);
-    try std.testing.expectEqual(max_rows, window());
-    for (widths[0..n], 0..) |w, i| try std.testing.expectEqual(i + 1, w);
-    for (widths[0..n]) |w| try std.testing.expect(rowsOk(w));
-    // a sweep that fails afterwards leaves the load at the shipped width, and the guard narrows with it
-    serveWindow(true, null);
-    try std.testing.expectEqual(base_rows, window());
-    try std.testing.expect(!rowsOk(max_rows));
-    // buffers of the shipped rows: the sweep holds to them, so it never asks a width its draft cannot hold
-    sizeWindow(false);
-    try std.testing.expectEqual(base_rows, probeWidths(&widths));
-    try std.testing.expectEqual(base_rows, window());
-    try std.testing.expect(rowsOk(base_rows) and !rowsOk(base_rows + 1));
-}
 
 test {
     _ = @import("cuda_mtp_bytes.zig");
     _ = @import("cuda_mtp_nonfinite_test.zig");
     _ = @import("cuda_mtp_load.zig");
     _ = @import("cuda_mtp_prefill_test.zig");
+    _ = @import("cuda_mtp_test.zig");
 }

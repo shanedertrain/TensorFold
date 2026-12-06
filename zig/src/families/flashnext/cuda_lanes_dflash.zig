@@ -1,0 +1,224 @@
+//! --drafter on Flash Next's lanes: prompt chunks tap the target for DFlash2's contexts, and a round's streams draft
+const std = @import("std");
+const lanes = @import("lanes");
+const mtp = @import("cuda_mtp.zig");
+const lanes_draft = @import("cuda_lanes_draft.zig");
+const df = @import("dflash.zig");
+const df_frame = @import("dflash_frame.zig");
+const be = lanes.backend;
+const fast = @import("cuda_window_fast.zig");
+
+/// A drafting lane's context ring, its sequence starting at position 0 (a lane without drafts takes none).
+pub fn openSlot(self: anytype, l: anytype) !void {
+    if (l.draft == null) return;
+    if (l.slot == null) {
+        if (self.parts.on) {
+            const ring = try self.parts.takeRing(self.engine.driver, df.ring_bytes);
+            l.slot = df.Slot.initIn(ring);
+        } else {
+            l.slot = try df.Slot.init(self.engine.driver);
+        }
+    }
+    self.dflash.?.restart(&l.slot.?, 0);
+}
+
+pub fn dropSlot(self: anytype, l: anytype) void {
+    if (l.slot) |*sl| {
+        if (self.parts.on) self.parts.giveRing(self.gpa, sl.takeRing()) else sl.deinit();
+    }
+    l.slot = null;
+}
+
+/// The rows a drafting lane's window buffers hold streams for: a prompt chunk's for the MTP head, a window's with DFlas
+pub fn draftRows(self: anytype) usize {
+    return if (self.dflash != null) mtp.bufferRows() else self.engine.chunk;
+}
+
+/// Prompt rows [at, stop): with DFlash2 the pass taps its rows into the drafter's context (no head pass), else the
+pub fn prefillChunk(self: anytype, l: anytype, d: *mtp.Draft, ids: []const u32, at: usize, stop: usize, marks: anytype) !void {
+    const dr = self.dflash orelse return self.ops().prefillChunk(&l.seq, d, ids, at, stop, marks);
+    if (stop > d.cap or stop <= at or stop - at > dr.tap_rows) return error.PromptTooLong;
+    if (l.seq.fed != at or d.drafted != 0) return error.PositionMismatch;
+    d.media = if (l.seq.media) |*m| m.view() else null;
+    const last = stop == ids.len;
+    const hooks: @import("cuda_prompt.zig").batch.Hooks = .{ .logits = if (last) .last else .none, .prompt = true, .taps = dr.promptTaps() };
+    // --tp 2: rank 1 runs the chunk with the same taps and takes its rows into the stream's ring (the prompt's length)
+    if (self.ranks) |r| try r.forward(@TypeOf(self.tri()), self.tri(), &l.seq, ids[at..stop], hooks, ids.len) else {
+        var mine = hooks;
+        mine.marks = marks;
+        try self.engine.forward(@TypeOf(self.tri()), self.tri(), &l.seq, ids[at..stop], mine);
+    }
+    try dr.prompt(self.stream, &l.slot.?, at, stop - at, ids.len);
+}
+
+/// On by default: at --tp 2, queue DFlash2 before keepMany and sync only on DFlash2's download event so GPU DeltaNet
+fn overlapOn() bool {
+    return true;
+}
+
+/// A round's draft requests: each stream's kept rows rolled back to and fed to its context, then its 7 drafts cut to
+pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
+    const dr = self.dflash.?;
+    defer lanes_draft.depthLog(self, requests); // TF_FLASHNEXT_DEPTH_LOG=1: drafts a stream got by round width, as the
+    const rule = lanes_draft.rule(self, requests.len);
+    var positions: u64 = 0;
+    for (requests) |r| positions += r.position;
+    const plain = dr.plain.holds(requests.len, positions);
+    dr.asks += 1;
+    dr.plain_asks += @intFromBool(plain);
+    plainLog(dr, requests.len, positions, plain);
+    // TF_FLASHNEXT_WINDOW_FAST at --tp 2: every request's rollback to rank 1 in one frame, before or overlapped with DF
+    const together = self.ranks != null and fast.on();
+    const overlap = together and overlapOn() and requests.len <= df.MAX_S;
+    if (together and !overlap) try keepsTogether(self, requests);
+    var reqs: [df.MAX_S]df.Req = undefined;
+    var outs: [df.MAX_S][df.BLOCK - 1]u32 = undefined;
+    var probs: [df.MAX_S][df.BLOCK - 1]f64 = undefined;
+    var which: [df.MAX_S]usize = undefined;
+    var counts: [df.MAX_S]usize = undefined;
+    var stops: [df.MAX_S]f64 = undefined;
+    var n: usize = 0;
+    for (requests, 0..) |r, ri| {
+        if (r.lanes != null) return error.TreesNotBuilt;
+        const l = try self.lane(r.stream);
+        const d = if (l.draft) |*x| x else return error.NoDraftHead;
+        var kept: usize = 0;
+        var anchor: u32 = undefined;
+        var fed: usize = l.seq.fed;
+        if (r.rows) |path| {
+            for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+            if (path.len == 0 or r.follow.len < path.len) return error.PositionMismatch;
+            if (overlap) {
+                if (path.len > d.rows) return error.CannotRewind;
+                fed = d.fed0 + path.len;
+            } else if (!together) {
+                // the window's kept rows: rollback is idempotent, so a later keep finds it done
+                try self.ops().rollback(&l.seq, d, path.len);
+                fed = l.seq.fed;
+            }
+            kept = path.len;
+            anchor = r.follow[path.len - 1];
+            if (l.chain.n > 0) {
+                const acc_f: f32 = @floatFromInt(path.len - 1);
+                l.acc_ema = 0.7 * l.acc_ema + 0.3 * acc_f;
+            }
+        } else {
+            if (d.open and !together) {
+                try self.ops().rollback(&l.seq, d, d.rows);
+                fed = l.seq.fed;
+            } else if (d.open and overlap) {
+                fed = d.fed0 + d.rows;
+            }
+            anchor = self.value(r.first orelse return error.NoFirstToken);
+            l.acc_ema = 3.0;
+        }
+        if (r.position != fed + 1) return error.PositionMismatch;
+        l.chain.n = 0;
+        // at most its depth, the cache's room and 7 (adaptive MoE cap per stream)
+        const room = l.seq.cap - fed - 1;
+        const base_k = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), @min(room, df.BLOCK - 1));
+        const base_stop = lanes_draft.stopFor(self, rule, r.stream.sampling);
+        const eff: DraftCap = if (!plain and base_k > 2 and base_stop < 0 and !mtp.isSampled(r.stream.sampling))
+            adaptiveCap(l.acc_ema, base_k, base_stop, requests.len)
+        else
+            .{ .k = base_k, .stop = base_stop };
+        counts[n] = if (plain) 0 else eff.k;
+        stops[n] = eff.stop;
+        reqs[n] = .{ .slot = &l.slot.?, .pos = @intCast(fed), .n = kept, .anchor = anchor, .propose = counts[n] > 0, .depth = @intCast(counts[n]), .out = &outs[n], .probs = &probs[n] };
+        which[n] = ri;
+        n += 1;
+        if (n == df.MAX_S and !overlap) {
+            try pass(self, dr, requests, reqs[0..n], which[0..n], counts[0..n], stops[0..n], false);
+            n = 0;
+        }
+    }
+    try pass(self, dr, requests, reqs[0..n], which[0..n], counts[0..n], stops[0..n], overlap);
+}
+
+const DraftCap = struct { k: usize, stop: f64 };
+
+fn adaptiveCap(ema: f32, base_k: usize, base_stop: f64, batch_lanes: usize) DraftCap {
+    // At 1u preserve baseline K and stop threshold (zero regression on any 1u prompt).
+    if (batch_lanes <= 1) return .{ .k = base_k, .stop = base_stop };
+    // Batched (>= 2u): prune low-acceptance streams' wasted draft rows while keeping K >= 4 to protect tail stragglers.
+    if (ema < 1.00) return .{ .k = @min(base_k, 4), .stop = @min(base_stop, -0.60) };
+    if (ema < 2.00) return .{ .k = @min(base_k, 5), .stop = @min(base_stop, -0.55) };
+    if (ema < 2.80) return .{ .k = @min(base_k, 6), .stop = @min(base_stop, -0.50) };
+    return .{ .k = base_k, .stop = base_stop };
+}
+
+/// --tp 2: each request's window kept as its loop would keep it (the request's kept path, or a whole open window), all
+fn keepsTogether(self: anytype, requests: []const be.DraftRequest) !void {
+    const max = 32;
+    var seqs: [max]*@import("cuda_prompt.zig").Seq = undefined;
+    var ds: [max]*mtp.Draft = undefined;
+    var counts: [max]usize = undefined;
+    var n: usize = 0;
+    for (requests) |r| {
+        if (r.lanes != null) return error.TreesNotBuilt;
+        const l = try self.lane(r.stream);
+        const d = if (l.draft) |*x| x else return error.NoDraftHead;
+        const count = if (r.rows) |path| path.len else if (d.open) d.rows else continue;
+        if (n == max) {
+            try self.ranks.?.keepMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], counts[0..n]);
+            n = 0;
+        }
+        seqs[n] = &l.seq;
+        ds[n] = d;
+        counts[n] = count;
+        n += 1;
+    }
+    if (n > 0) try self.ranks.?.keepMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], counts[0..n]);
+}
+
+/// TF_FLASHNEXT_DEPTH_LOG=2: one line a draft call, beside the verify passes' (cuda_lanes_verify.zig): its wall time
+fn plainLog(dr: *const df.Drafter, streams: usize, positions: u64, plain: bool) void {
+    const v = std.c.getenv("TF_FLASHNEXT_DEPTH_LOG") orelse return;
+    if (!std.mem.eql(u8, std.mem.span(v), "2")) return;
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.REALTIME, &ts);
+    const ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    const mean = if (streams > 0) positions / streams else 0;
+    std.log.info("dflash2 draft call: t {d} streams {d} mean context {d} plain {d}; plain calls {d} of {d}", .{ ms, streams, mean, @intFromBool(plain), dr.plain_asks, dr.asks });
+}
+
+/// One drafter call (a block pass for the proposing streams), then each one's chain of its count, cut by the stop rule.
+fn pass(self: anytype, dr: *df.Drafter, requests: []const be.DraftRequest, reqs: []const df.Req, which: []const usize, counts: []const usize, stops: []const f64, overlap: bool) !void {
+    if (reqs.len == 0) {
+        if (overlap) try keepsTogether(self, requests);
+        return;
+    }
+    if (self.ranks) |r| try callRank(self, r, dr, requests, reqs, which);
+    if (overlap) {
+        var chosen: [df.MAX_S]df.Req = undefined;
+        const pending = try dr.draftBegin(@TypeOf(self.tri()), self.engine, self.tri(), reqs, &chosen);
+        try keepsTogether(self, requests);
+        try dr.draftFinish(pending);
+    } else {
+        try dr.draft(@TypeOf(self.tri()), self.engine, self.tri(), reqs);
+    }
+    for (reqs, which, counts, stops) |q, ri, count, stop_c| {
+        if (!q.propose) continue;
+        const r = requests[ri];
+        const l = try self.lane(r.stream);
+        var stop: mtp.Stop = .{ .c = stop_c };
+        for (0..count) |j| {
+            const t = stop.take(j, q.probs[j]);
+            if (!t.propose) break;
+            l.chain.tokens[l.chain.n] = q.out[j];
+            l.chain.probs[l.chain.n] = q.probs[j];
+            l.chain.n += 1;
+            if (!t.more) break;
+        }
+    }
+}
+
+/// --tp 2: rank 0's drafter call to rank 1, sent before its own block pass (the two passes meet in its top-16 gather),
+fn callRank(self: anytype, r: anytype, dr: *const df.Drafter, requests: []const be.DraftRequest, reqs: []const df.Req, which: []const usize) !void {
+    var blocks: [df.MAX_S][df_frame.block_bytes]u8 = undefined;
+    for (reqs, which, blocks[0..reqs.len]) |q, ri, *b| {
+        const l = try self.lane(requests[ri].stream);
+        df_frame.pack(df_frame.describe(dr.rounds, q, l.seq.rank_id), b);
+    }
+    try r.drafterCall(blocks[0..reqs.len]);
+}

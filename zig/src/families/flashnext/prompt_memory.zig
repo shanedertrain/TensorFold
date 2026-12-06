@@ -6,8 +6,10 @@ pub const WIDE = 4 * D;
 pub const PLE_TAIL = 9;
 pub const PMAX = 8192;
 pub const CS_ROW = 3 * WIDE * 2;
-const R = PMAX;
-pub const sizes = .{
+/// The prompt planes for chunks of up to R rows (the engine's: R = PMAX; the slice check's chunks are smaller).
+pub fn sizesFor(comptime R: usize) type {
+    return struct {
+        pub const v = .{
     .ids = R * 4,
     .pids = R * 16 * 4,
     .h = .{ R * WIDE * 2, R * WIDE * 2 },
@@ -65,12 +67,22 @@ pub const sizes = .{
     .ys = R * 6144 * 4,
     .mids = R * 4,
     .n_add = 16,
-};
+        };
+    };
+}
+
+pub const sizes = sizesFor(PMAX).v;
 
 pub fn bytes() u64 {
+    return bytesFor(PMAX);
+}
+
+/// The prompt planes' bytes for chunks of up to R rows (each part at least 64 bytes).
+pub fn bytesFor(comptime R: usize) u64 {
+    const s = sizesFor(R).v;
     var total: u64 = 0;
-    inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |name| {
-        const size = @field(sizes, name);
+    inline for (@typeInfo(@TypeOf(s)).@"struct".field_names) |name| {
+        const size = @field(s, name);
         if (comptime std.mem.eql(u8, name, "h")) {
             inline for (size) |n| total += @max(n, 64);
         } else total += @max(size, 64);

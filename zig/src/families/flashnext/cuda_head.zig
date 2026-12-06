@@ -1,6 +1,35 @@
-//! Optional vocabulary-column partitioning: each rank retains the checkpoint bits for its own output rows.
+//! The lm_head's loading, and optional vocabulary-column partitioning: each rank keeps its own output rows' bits.
 const std = @import("std");
+const cuda = @import("cuda");
+const wt = @import("cuda_prompt_wt.zig");
+const fm = @import("cuda_fitq_matrix.zig");
 const Tensor = @import("core").safetensors.Tensor;
+
+/// The lm_head: BF16 (a rank's rows when sharded), MLX affine 4-bit, or (with `up`) a FITQ folder's plain8 rows (at two
+pub fn load(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, world: usize, rank: usize, up: ?*fm.Uploads) !wt.Q4 {
+    if (up) |u| {
+        if (try enabled()) return error.BadHeadSharding;
+        const fl = @import("cuda_fitq_load.zig");
+        return fl.head(gpa, u, store, try fl.Split.of(world, rank));
+    }
+    const t = try store.tensor("language_model.lm_head.weight");
+    if (t.dtype == .bf16) {
+        if (!t.is(.bf16, &.{ wt.vocab, wt.dims })) return error.UnexpectedTensor;
+        return @import("cuda_projection.zig").dense(gpa, driver, if (try enabled()) try shard(t, world, rank) else t);
+    }
+    if (t.dtype == .u32 and t.rank == 2 and t.dim(1) == wt.dims / 4) {
+        if (try enabled()) return error.BadHeadSharding;
+        return @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, store, "language_model.lm_head", wt.vocab, wt.dims);
+    }
+    if (try enabled()) return error.BadHeadSharding;
+    var buf: [80]u8 = undefined;
+    const w = try wt.join3(gpa, store, &buf, "language_model.lm_head", "");
+    defer gpa.free(w.w);
+    defer gpa.free(w.s);
+    defer gpa.free(w.b);
+    if (w.w.len != wt.vocab * (wt.dims / 8) * 4) return error.UnexpectedTensor;
+    return wt.uploadQ4(gpa, driver, w.w, w.s, w.b, wt.vocab, wt.dims / 8);
+}
 
 /// TF_FLASHNEXT_SHARD_HEAD: unset, blank or 0 keeps the whole output head on each rank, 1 keeps only its half.
 pub fn setting(value: ?[]const u8) !bool {

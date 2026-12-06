@@ -1,17 +1,28 @@
 //! Flash Next's glue launches: our own kernels (cuda_glue.zig), or the captured Triton cubins where a set is loaded.
-
 const std = @import("std");
 const cuda = @import("cuda");
 const aot = cuda.aot;
-
 /// The TF_FLASHNEXT_* startup check; the tool mains take it here, as a file belongs to one module
 pub const env_validate = @import("env_validate.zig");
 pub const embed = @import("cuda_embed.zig");
+/// A resident token table's pointers and form (Tri's own `embed` method shadows the module inside Tri).
+const TableRows = embed.Rows;
 pub const projection = @import("cuda_projection.zig");
 pub const projection_load = @import("cuda_projection_load.zig");
+/// FITQ records to the A8 kernels' matrices (repacked on the card, input signs shared)
+pub const fitq_matrix = @import("cuda_fitq_matrix.zig");
+/// A FITQ folder's dense roles, the pass's planned launches, and the matmul entry they run through
+pub const fitq_load = @import("cuda_fitq_load.zig");
+pub const fitq_proj = @import("cuda_fitq_proj.zig");
+pub const fitq_pass = @import("cuda_fitq_pass.zig");
+/// A FITQ file's header (or a planned tensors map) through the engine's admission, every refusal listed (tf-fitq-admit)
+pub const fitq_admit = @import("cuda_fitq_admit.zig");
+pub const store = @import("cuda_store.zig");
 pub const rank_engine = @import("cuda_rank_engine.zig");
 pub const collective = @import("cuda_collective.zig");
 pub const rank_wire = @import("cuda_rank_wire.zig");
+/// TP2's exchanges: fabric/tp's mailbox opened over the rank link (direct card-to-card inboxes, probed at load).
+pub const tp2_xchg = @import("cuda_tp2_xchg.zig");
 pub const modelopt_experts = @import("cuda_modelopt_experts.zig");
 /// The MoE pass's native routed experts (NVFP4, block FP8), whose FP8 call a device test takes.
 pub const moe_native = @import("cuda_moe_native.zig");
@@ -32,6 +43,9 @@ pub const mlp = @import("cuda_mlp.zig");
 pub const moe = @import("cuda_moe.zig");
 pub const attn = @import("cuda_attn.zig");
 pub const ple = @import("cuda_ple.zig");
+/// The n-gram table's FITQ records and the rows built from them on the card (fn_ngram_rows), for its contract
+pub const ple_fitq = @import("cuda_ple_fitq.zig");
+pub const ple_device = @import("cuda_ple_device.zig");
 pub const ple_check = @import("cuda_ple_check.zig");
 pub const mix = @import("cuda_mix.zig");
 pub const prompt = @import("cuda_prompt.zig");
@@ -39,15 +53,26 @@ pub const prompt = @import("cuda_prompt.zig");
 pub const row_path = @import("cuda_rows.zig");
 /// The MTP head's drafts: its forward, the chain, the verify window's rows and their rollback
 pub const mtp = @import("cuda_mtp.zig");
+/// DFlash2's bf16 linears' launches (tf-cuda-test dflash-mm)
+pub const dflash_mm = @import("dflash_mm.zig");
 /// Each layer's Living Weights pocket in the forward
 pub const pocket = @import("cuda_pocket.zig");
 /// Living Weights' trainer over the batched pass
 pub const train = @import("cuda_train.zig");
 /// Decisions' label scores (the lanes backend's `score`)
 pub const score = @import("cuda_score.zig");
+/// A layer check (tf-flashnext-layers): its plan, reference files, numbers, and the rig on the serving loaders
+pub const layer_plan = @import("cuda_layer_plan.zig");
+pub const layer_refs = @import("cuda_layer_refs.zig");
+pub const layer_stats = @import("cuda_layer_stats.zig");
+pub const layer_rig = @import("cuda_layer_rig.zig");
 pub const native = @import("cuda_lanes.zig").Namespace(Tri);
 /// Our own glue kernels, which every launch takes when no captured set is loaded
 pub const Glue = glue_.Glue;
+/// Its declarations: the FITQ read-out feeds (HcFeed, feed_down, feed_up) the contract checks take
+pub const hc_glue = glue_;
+/// The attention launches' shared bytes, which the decode contract launches the replaced chunks with
+pub const glue_shapes = @import("cuda_glue_shapes.zig");
 pub const batch_lanes = @import("cuda_batch_lanes.zig");
 /// A stream's caches through a page table, as the cache launches take them (TF_FLASHNEXT_KV_PAGES)
 pub const Pg = glue_.Pg;
@@ -55,6 +80,8 @@ pub const Pg = glue_.Pg;
 pub const Heads = @import("cuda_heads.zig").Heads;
 /// What one rank keeps of a layer under the head split, which the head split's device test cuts by
 pub const heads_cut = @import("heads_cut.zig");
+/// Two cards split by heads (FITQ files): the pass's exchanges, the verification mode, the head's pick pairs
+pub const tp2 = @import("cuda_tp2.zig");
 const glue_ = @import("cuda_glue.zig");
 
 const p = aot.ptr;
@@ -112,6 +139,11 @@ pub const Tri = struct {
         return t.glue("_qmm_hcdown") != null and t.glue("_hc_reduce_act") != null and t.glue("_qmm_upmix") != null;
     }
 
+    /// fn_hc_reduce_act is ours: it adds K slices in reduce_kernel's order (cuda_batch_hc.slicesOn hands it them).
+    pub fn reduceActOwned(t: Tri) bool {
+        return t.glue("_hc_reduce_act") != null;
+    }
+
     /// Our glue when it owns every attention launch a shared round's lanes take in one (TF_FLASHNEXT_ATTN_LANES).
     pub fn lanesGlue(t: Tri) ?*const Glue {
         inline for (.{ "_attn_prep", "_pool", "_scores", "_chunks", "_merge" }) |name| if (t.glue(name) == null) return null;
@@ -121,6 +153,12 @@ pub const Tri = struct {
     /// Fusing chunks and merge requires both operations to belong to our glue.
     pub fn fusedAttentionOwned(t: Tri) bool {
         return t.glue("_chunks") != null and t.glue("_merge") != null;
+    }
+
+    /// Our glue when it owns both merge and the output gate (fn_attn_merge_gate runs the two in one launch).
+    pub fn mergeGateGlue(t: Tri) ?*const Glue {
+        if (t.glue("_merge") == null or t.glue("_attn_gate") == null) return null;
+        return t.own;
     }
 
     /// glue.embed: ids (R,) int32 into (R, copies * dims) bf16, MLX 4-bit group 32.
@@ -138,6 +176,22 @@ pub const Tri = struct {
     pub fn embedDense(t: Tri, ids: u64, w: u64, out: u64, dims: usize, copies: usize, rows: usize) !void {
         const g = t.own orelse return error.NativeGlueRequired;
         try g.embedDense(t.s, ids, w, out, dims, copies, rows);
+    }
+
+    /// FITQ int8 rows (u8 [vocab, dims], fp16 scale [vocab]) widened to bf16 as looked up, into `copies` streams each.
+    pub fn embedInt8Rows(t: Tri, ids: u64, u8s: u64, scale: u64, out: u64, dims: usize, copies: usize, rows: usize) !void {
+        const g = t.own orelse return error.NativeGlueRequired;
+        try g.embedInt8Rows(t.s, ids, u8s, scale, out, dims, copies, rows);
+    }
+
+    /// The token rows of ids (R,) int32 from the resident table `tab`, in its own form, into (R, copies * dims) bf16.
+    pub fn embedRows(t: Tri, tab: TableRows, ids: u64, out: u64, dims: usize, copies: usize, rows: usize) !void {
+        switch (tab.kind) {
+            .affine4 => try t.embed(ids, tab.w, tab.s, tab.b, out, dims, copies, rows),
+            .bf16 => try t.embedDense(ids, tab.w, out, dims, copies, rows),
+            .int8row => try t.embedInt8Rows(ids, tab.w, tab.s, out, dims, copies, rows),
+            .coded => try (t.own orelse return error.NativeGlueRequired).embedCodedRows(t.s, ids, tab.w, tab.s, out, dims, copies, rows, tab.coded.?),
+        }
     }
 
     /// glue.rmsnorm per row and `group` features: bf16 out [rows, dims] and 32-group sums; x rows `x_stride` apart.
@@ -327,6 +381,18 @@ pub const Tri = struct {
         return g.attnFused(t.s, q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
     }
 
+    /// attnFused for dense rows two a block (same bytes), ours only.
+    pub fn attnFused2(t: Tri, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads) !void {
+        const g = t.glue("_chunks") orelse return error.NoGlue;
+        return g.attnFused2(t.s, q, kc, vc, pos, out, ids, nk, sparse, rows, h);
+    }
+
+    /// Whether dense prompt rows may take attnFused2: our glue, bf16 caches in one window, TF_FLASHNEXT_ATTN_ROWS2 on.
+    pub fn rows2Usable(t: Tri, pg: Pg) bool {
+        const g = t.glue("_chunks") orelse return false;
+        return pg.pt == 0 and !g.kv8 and glue_.rows2On();
+    }
+
     /// Whether every launch that reads or writes the caches is ours, so a stream's caches may be paged.
     pub fn pagesOwned(t: Tri) bool {
         return t.glue("_attn_prep") != null and t.glue("_pool") != null and t.glue("_scores") != null and t.glue("_chunks") != null;
@@ -447,13 +513,19 @@ pub const Tri = struct {
             int("x_stride", x_stride),
         }, &.{ ci("D", 2560), ci("NE", 513), ci("BM", 16), ci("BLOCK_E", 32), ci("BK", 256) });
     }
-};
 
+    /// Own glue when it handles both `_router` and `_topk_rows` (enables fused single-launch decode routing).
+    pub fn routeFuseGlue(t: Tri) ?*const Glue {
+        const g = t.glue("_router") orelse return null;
+        return if (t.glue("_topk_rows") != null) g else null;
+    }
+};
 test {
     _ = @import("cuda_split_lane_test.zig");
     _ = @import("cuda_cap_test.zig");
     _ = @import("cuda_mtp_graphs_test.zig");
     _ = @import("cuda_graph_tail.zig");
+    _ = @import("cuda_mtp_roll_test.zig");
     _ = embed;
     _ = hc;
     _ = tiles;
@@ -476,12 +548,26 @@ test {
     _ = @import("cuda_config.zig");
     _ = @import("cuda_tfq3.zig");
     _ = @import("cuda_lanes_explain.zig");
+    _ = @import("dflash.zig");
+    _ = @import("dflash_ranks.zig");
+    _ = @import("dflash_frame.zig");
     _ = @import("cuda_projection_load.zig");
+    _ = fitq_matrix;
+    _ = fitq_load;
+    _ = fitq_proj;
+    _ = fitq_pass;
+    _ = fitq_admit;
+    _ = @import("cuda_fitq_experts.zig");
+    _ = @import("cuda_engine_kits.zig");
+    _ = @import("cuda_rows.zig");
     _ = @import("cuda_rank_engine.zig");
     _ = @import("cuda_rank_verify.zig");
+    _ = @import("cuda_rank_round.zig");
+    _ = @import("cuda_lockstep.zig");
     _ = @import("cuda_round_graph.zig");
     _ = @import("cuda_rank_memory.zig");
     _ = @import("cuda_rank_wire.zig");
+    _ = @import("cuda_tp2_xchg.zig");
     _ = @import("cuda_moe_exchange.zig");
     _ = @import("cuda_modelopt_experts.zig");
     _ = @import("cuda_modelopt_threads.zig");
@@ -496,77 +582,16 @@ test {
     _ = pocket;
     _ = train;
     _ = @import("living.zig");
-}
-
-test "embed grid is one program per row and per group of 32" {
-    try std.testing.expectEqual([3]u32{ 4, 80, 1 }, embedGrid(4, 2560));
-}
-
-test "rmsnorm block is the next power of two at or above the group" {
-    try std.testing.expectEqual(@as(usize, 4096), rmsBlock(2560));
-    try std.testing.expectEqual(@as(usize, 16384), rmsBlock(10240));
-}
-
-pub const fn_back = @import("cuda_fn_back.zig");
-
-pub const gradient_gate = @import("cuda_gradient_gate.zig");
-test {
+    _ = layer_plan;
+    _ = layer_refs;
+    _ = layer_stats;
+    _ = layer_rig;
+    _ = @import("cuda_layer_check_test.zig");
+    _ = @import("cuda_mtp_formats_test.zig");
+    _ = @import("cuda_launch_test.zig");
     _ = gradient_gate;
     _ = @import("rope_yarn_core_test.zig");
-}
-
-test "prompt tiles retain per-operation ownership" {
-    var set: aot.Set = undefined;
-    var own: Glue = undefined;
-    var t: Tri = .{ .own = &own, .s = undefined };
-    try std.testing.expect(t.readoutTilesOwned());
-    try std.testing.expect(t.fusedAttentionOwned());
-    try std.testing.expect(t.pagesOwned());
-    t.set = &set;
-    t.own = null;
-    try std.testing.expect(!t.readoutTilesOwned());
-    try std.testing.expect(!t.fusedAttentionOwned());
-    try std.testing.expect(!t.pagesOwned());
-    t.own = &own;
-    const entries_ = .{ "_qmm_hcdown", "_hc_reduce_act", "_qmm_upmix", "_chunks", "_merge" };
-    for (0..32) |mask| {
-        own.mixed = 0;
-        inline for (entries_, 0..) |name, i| {
-            if (mask & (@as(usize, 1) << i) != 0) own.mixed |= glue_.entryBit(name);
-        }
-        try std.testing.expectEqual(mask & 7 == 7, t.readoutTilesOwned());
-        try std.testing.expectEqual(mask & 24 == 24, t.fusedAttentionOwned());
-    }
-    // pages need every cache launch ours: prep, pooling, scores and chunks (the merge reads no cache)
-    const cache = .{ "_attn_prep", "_pool", "_scores", "_chunks" };
-    for (0..16) |mask| {
-        own.mixed = 0;
-        inline for (cache, 0..) |name, i| {
-            if (mask & (@as(usize, 1) << i) != 0) own.mixed |= glue_.entryBit(name);
-        }
-        try std.testing.expectEqual(mask == 15, t.pagesOwned());
-    }
-}
-
-test "a paged launch never reaches a captured entry" {
-    var set: aot.Set = undefined;
-    const t: Tri = .{ .set = &set, .s = undefined };
-    const pg: Pg = .{ .pt = 64, .ps = 1, .ptok = 32 };
-    try std.testing.expectError(error.PagedCapturedGlue, t.attnPrep(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e-6, 1, 0, .full, pg));
-    try std.testing.expectError(error.PagedCapturedGlue, t.qsaPool(0, 0, 0, 0, 0, 1e-6, 1, pg));
-    try std.testing.expectError(error.PagedCapturedGlue, t.qsaScores(0, 0, 0, 0, 16, 1, 1, pg));
-    try std.testing.expectError(error.PagedCapturedGlue, t.attnChunks(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, .full, 1, true, pg));
-    try std.testing.expectError(error.NoGlue, t.attnFused(0, 0, 0, 0, 0, 0, 0, 0, 1, .full, pg));
-}
-
-test "a captured entry takes the whole layer's heads only" {
-    var set: aot.Set = undefined;
-    const t: Tri = .{ .set = &set, .s = undefined };
-    try std.testing.expectError(error.RowShape, t.attnPrep(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e-6, 1, 0, .half, .{}));
-    try std.testing.expectError(error.RowShape, t.attnChunks(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, .half, 1, true, .{}));
-    try std.testing.expectError(error.RowShape, t.attnMerge(0, 0, 0, 0, 0, 0, 0, 1, .half, true));
-}
-
-test {
     _ = @import("cuda_score.zig").CapabilityCases(native.Cuda);
 }
+pub const fn_back = @import("cuda_fn_back.zig");
+pub const gradient_gate = @import("cuda_gradient_gate.zig");

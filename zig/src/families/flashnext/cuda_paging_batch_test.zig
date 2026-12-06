@@ -45,6 +45,9 @@ const Fake = struct {
     pub fn fusedAttentionOwned(_: @This()) bool {
         return C.tri().fusedAttentionOwned();
     }
+    pub fn mergeGateGlue(_: @This()) ?*const flash.Glue {
+        return null;
+    }
     pub fn attnPrep(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
     }
@@ -65,6 +68,12 @@ const Fake = struct {
     pub fn attnFused(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, pg: flash.Pg) !void {
         try std.testing.expectEqual(C.expected_pg, pg);
         C.fused += 1;
+    }
+    pub fn rows2Usable(_: @This(), _: flash.Pg) bool {
+        return false;
+    }
+    pub fn attnFused2(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        return error.NotAPagedLaunch;
     }
     pub fn hcNormalize(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn hcDenseMix(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
@@ -98,6 +107,7 @@ test "paged grouped prompts: every current attention route receives the sequence
     k.tiles.fact_fold = fun(&driver, 2);
     k.lane = fun(&driver, 3);
     k.select = fun(&driver, 4);
+    k.select_fast = k.select;
     var s: B.Scratch = undefined;
     s.mixed = 0x100000000;
     s.xsm = 0x200000000;
@@ -122,12 +132,14 @@ test "paged grouped prompts: every current attention route receives the sequence
     var lw: Layer = undefined;
     lw.heads = .full;
     lw.proj.native = null;
+    lw.proj.fitq = null;
     lw.proj.w.ptr = 0x1000;
     lw.proj.s.ptr = 0x2000;
     lw.proj.b.ptr = 0x3000;
     lw.proj.k = 7680;
     lw.proj.n = 13952;
     lw.out.native = null;
+    lw.out.fitq = null;
     lw.out.w.ptr = 0x4000;
     lw.out.s.ptr = 0x5000;
     lw.out.b.ptr = 0x6000;

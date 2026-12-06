@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const Config = @import("config.zig").Config;
 const shards = @import("shards.zig");
+const fitq = @import("../fitq.zig");
 
 pub const prefix = shards.prefix;
 
@@ -113,6 +114,7 @@ pub fn loadAt(gpa: std.mem.Allocator, io: std.Io, factory: anytype, dir: []const
 
 /// Search `prefixes` in order so looped SenseNova checkpoints can opt into `"model.visual."` without widening others.
 pub fn loadWithPrefixes(gpa: std.mem.Allocator, io: std.Io, factory: anytype, dir: []const u8, c: Config, prefixes: []const []const u8) !Weights {
+    if (try fitq.present(io, dir)) return loadFitq(gpa, io, factory, dir, c, prefixes);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -184,6 +186,104 @@ fn turnPatch(gpa: std.mem.Allocator, r: Ref, c: Config) !void {
         for (0..3) |ch| for (0..c.temporal) |t| for (0..plane) |yx| {
             dst[(ch * c.temporal + t) * plane + yx] = row[(t * plane + yx) * 3 + ch];
         };
+    }
+}
+
+/// Dequantize a 2D FITQ int8row tensor (`u8` + fp16 per-row `scale`) into BF16 bytes (`dst`).
+pub fn dequantInt8RowToBf16(u8_vals: []const u8, scale_bytes: []const u8, rows: usize, cols: usize, dst: []u8) !void {
+    if (u8_vals.len != rows * cols or scale_bytes.len != rows * 2 or dst.len != rows * cols * 2) return error.UnexpectedVisionTensor;
+    for (0..rows) |row| {
+        const s_u16 = std.mem.readInt(u16, scale_bytes[row * 2 ..][0..2], .little);
+        const sc: f32 = @floatCast(@as(f16, @bitCast(s_u16)));
+        const src_row = u8_vals[row * cols ..][0..cols];
+        const dst_row = dst[row * cols * 2 ..][0 .. cols * 2];
+        for (0..cols) |col| {
+            const v: f32 = (@as(f32, @floatFromInt(src_row[col])) - 128.0) * sc;
+            std.mem.writeInt(u16, dst_row[col * 2 ..][0..2], f32ToBf16(v), .little);
+        }
+    }
+}
+
+fn f32ToBf16(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    if ((u & 0x7fff_ffff) > 0x7f80_0000) return @truncate((u >> 16) | 0x0040);
+    const lsb: u32 = (u >> 16) & 1;
+    return @truncate((u +% (0x7fff + lsb)) >> 16);
+}
+
+/// Load a FITQ checkpoint's vision tower, dequantizing int8row 2D weights to BF16 on load.
+fn loadFitq(gpa: std.mem.Allocator, io: std.Io, factory: anytype, dir: []const u8, c: Config, prefixes: []const []const u8) !Weights {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var file = try fitq.File.open(gpa, io, dir, .{ .prefixes = prefixes });
+    defer file.close(io);
+    var used_prefix: []const u8 = prefix;
+    var found_count: usize = 0;
+    for (prefixes) |pfx| {
+        var n: usize = 0;
+        for (file.records()) |r| if (std.mem.startsWith(u8, r.name, pfx)) {
+            n += 1;
+        };
+        if (n > 0) {
+            used_prefix = pfx;
+            found_count = n;
+            break;
+        }
+    }
+    if (found_count == 0) return error.NoVisionTower;
+    var w: Weights = .{ .buf = undefined, .blocks = try gpa.alloc(Block, c.depth) };
+    errdefer gpa.free(w.blocks);
+    const wants = (try wanted(arena, c, &w)).items;
+    if (found_count != wants.len) return error.UnexpectedVisionTensors;
+    const recs = try arena.alloc(*const fitq.Record, wants.len);
+    var total: usize = 0;
+    for (wants, recs, 0..) |want, *rp, i| {
+        const name = try std.fmt.allocPrint(arena, "{s}{s}", .{ used_prefix, want.name });
+        const r = file.record(name) orelse return error.MissingVisionTensor;
+        const torch_patch = i == 0 and r.rank == 5 and std.mem.eql(usize, r.shape[0..5], &.{ c.hidden, 3, c.temporal, c.patch, c.patch });
+        const shape_ok = torch_patch or (r.rank == want.shape.len and std.mem.eql(usize, r.shape[0..r.rank], want.shape));
+        switch (r.kind) {
+            .exact => if (r.dtype != .bf16 or !shape_ok) return error.UnexpectedVisionTensor,
+            .int8row => if (want.shape.len != 2 or !shape_ok) return error.UnexpectedVisionTensor,
+            else => return error.UnexpectedVisionTensor,
+        }
+        rp.* = r;
+        total = std.mem.alignForward(usize, total, 256) + 2 * count(want.shape);
+    }
+    w.buf = try factory.buffer(total, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+    errdefer w.buf.deinit();
+    var at: usize = 0;
+    for (wants, recs) |want, r| {
+        const nbytes = 2 * count(want.shape);
+        at = std.mem.alignForward(usize, at, 256);
+        want.ref.* = .{ .buf = w.buf, .off = at };
+        const dst = w.buf.contents()[at..][0..nbytes];
+        switch (r.kind) {
+            .exact => @memcpy(dst, r.parts.data),
+            .int8row => try dequantInt8RowToBf16(r.parts.u8, r.parts.scale, r.shape[0], r.shape[1], dst),
+            else => unreachable,
+        }
+        at += nbytes;
+    }
+    if (recs[0].shape[4] == 3) try turnPatch(gpa, w.patch_w, c);
+    return w;
+}
+
+test "dequantInt8RowToBf16 decodes FITQ int8row weights to BF16" {
+    const u8_vals = [_]u8{ 128, 130, 126, 129, 127, 132 };
+    const s0: u16 = @bitCast(@as(f16, 0.5));
+    const s1: u16 = @bitCast(@as(f16, 0.25));
+    var scales: [4]u8 = undefined;
+    std.mem.writeInt(u16, scales[0..2], s0, .little);
+    std.mem.writeInt(u16, scales[2..4], s1, .little);
+    var out: [12]u8 = undefined;
+    try dequantInt8RowToBf16(&u8_vals, &scales, 2, 3, &out);
+    const expected = [_]f32{ 0.0, 1.0, -1.0, 0.25, -0.25, 1.0 };
+    for (expected, 0..) |want, i| {
+        const got_u16 = std.mem.readInt(u16, out[i * 2 ..][0..2], .little);
+        const got: f32 = @bitCast(@as(u32, got_u16) << 16);
+        try std.testing.expectEqual(want, got);
     }
 }
 

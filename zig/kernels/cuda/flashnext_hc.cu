@@ -8,6 +8,7 @@
 #include "common/fold.cuh"
 #include "common/glue_math.cuh"
 #include "common/qmm_frag.cuh"
+#include "fitq_rot.cuh"
 
 using namespace tf_glue;
 
@@ -56,7 +57,7 @@ using tf_common::block_sum_serial;
 
 using namespace fn_hc;
 
-// glue._hc_writeback, program (row, 256 columns): MODE 0 sums only, 2 MoE slots (fp32 y and weights), 4 K slices.
+// glue._hc_writeback, program (row, 256 columns): MODE 0 sums only, 2 MoE slots (fp32 y and weights), 4 K slices, 5
 template <int MODE>
 __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
                                              const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
@@ -71,6 +72,8 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
         float acc = BR[static_cast<long long>(r) * D + d];
         for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
         branch = rbf(acc);
+    } else if constexpr (MODE == 5) {
+        branch = bf(reinterpret_cast<const __nv_bfloat16*>(BR)[static_cast<long long>(r) * D + d]);
     } else if constexpr (MODE == 2) {
         float acc = 0.0f;
         for (int k = 0; k <= TOPK; ++k) {
@@ -101,21 +104,18 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
 extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback0(const __nv_bfloat16* H, float* PSS, int D, int S) {
     hc_writeback<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, 0, D, S, 0, 1, 1);
 }
-
-extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
-                                                                      const __nv_bfloat16* INJ, const float* Y,
-                                                                      const float* WTS, int D, int S, int TOPK, int SLOTS) {
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ, const float* Y, const float* WTS, int D, int S, int TOPK, int SLOTS) {
     hc_writeback<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
 }
-
-extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
-                                                                         const float* BR, const __nv_bfloat16* INJ,
-                                                                         long long RS, int D, int S, int WORLD) {
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR, const __nv_bfloat16* INJ, long long RS, int D, int S, int WORLD) {
     hc_writeback<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
 }
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* BR, const __nv_bfloat16* INJ, int D, int S) {
+    hc_writeback<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
+}
 
-// hc_writeback<MODE> then fn_hc_normalize in one block a row, slices summed and added in their order: the same bits.
-template <int MODE, int NC, int S>
+// hc_writeback<MODE> then fn_hc_normalize in one block a row (threads 256 on take no column under GUARD).
+template <int MODE, int NC, int S, bool GUARD = false>
 __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
                                                   const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
                                                   const float* __restrict__ Y, const float* __restrict__ WTS,
@@ -125,7 +125,9 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
     __shared__ float red[NC][8][S];
     __shared__ float rinv[S];
     const int r = blockIdx.x, warp = threadIdx.x >> 5;
+    const bool cols = !GUARD || threadIdx.x < 256;
     float hv[NC][S];
+    if (cols) {
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const int d = c * 256 + threadIdx.x;
@@ -155,6 +157,7 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
             if ((threadIdx.x & 31) == 0) red[c][warp][s] = ss;
         }
     }
+    }
     __syncthreads();
     if (threadIdx.x < S) {
         float all = 0.0f;
@@ -167,6 +170,7 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
         rinv[threadIdx.x] = tf_common::rms_scale(all, D, eps);
     }
     __syncthreads();
+    if (cols) {
 #pragma unroll
     for (int c = 0; c < NC; ++c)
 #pragma unroll
@@ -175,6 +179,7 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
             NORM[static_cast<long long>(r) * S * D + col] =
                 __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c][s], rinv[s]), SCALE[col]));
         }
+    }
 }
 
 // Flash Next's shape: 2560 columns (10 slices), 4 streams.
@@ -192,6 +197,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(co
     hc_writeback_norm<4, 10, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
 }
 
+#include "flashnext_hc_feed.cuh"
 // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
 extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORMED,
@@ -305,6 +311,7 @@ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act(const float*
     }
 }
 
+#include "flashnext_hc_reduce_fitq.cuh"
 // fn_hc_norm's 1 / rms of each row's streams [M, SS], a thread each: the column blocks' sums in order.
 extern "C" __global__ void fn_hc_rinv(const float* __restrict__ PSS, float* __restrict__ RINV, int M, float eps, int D,
                                       int NC, int SS) {
@@ -587,3 +594,6 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_upmix_up(const __nv_bflo
         XSM[static_cast<long long>(m0 + threadIdx.x) * (D / 32) + j] = sum;
     }
 }
+
+#include "flashnext_hc_readout.cuh"
+#include "flashnext_hc_bf16.cuh"

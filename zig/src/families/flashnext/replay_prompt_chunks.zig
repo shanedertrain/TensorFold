@@ -32,6 +32,7 @@ const Hooks = Prompt.Hooks;
 
 pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
     if (p.r.fsr != null) return error.FsrProfileNeedsActualRoutes;
+    if (p.fitq != null) return error.FitqProfileUnsupported; // the classes are the MLX kernels'
     const r = p.r;
     const b = &p.b;
     const L0 = &m.layers[0];
@@ -191,6 +192,7 @@ pub fn chunkMarked(ps: []const *Prompt, m: *Model, gpa: std.mem.Allocator, token
     var hooks: Hooks = .{ .m = m, .segs = segs[0..N] };
     if (r.fsr != null) try @import("fsr_prompt.zig").run(m, segs[0..N]) else m.gpu_seconds += try segments.run(r.device, queues[0..N], LAYERS, if (r.serial) .serial else .concurrent, &hooks);
     if (ps[0].wide) |wd| try wd.check(); // a weight the load left out of the width table fails the pass
+    if (ps[0].fitq) |f| try f.check(); // a FITQ matrix left out or over the scratch fails the pass
     const sl = &segs[N - 1];
     m.state = if (N % 2 == 0) a else 1 - a; // each segment flipped it once
     m.state_row = 0;
@@ -198,6 +200,36 @@ pub fn chunkMarked(ps: []const *Prompt, m: *Model, gpa: std.mem.Allocator, token
     @memcpy(cin_old[0 .. PLE_TAIL * WIDE * 2], sl.p.b.cin.b.contents()[sl.rows * WIDE * 2 .. (sl.rows + PLE_TAIL) * WIDE * 2]);
     for (tokens) |tok| m.ple.hist = .{ m.ple.hist[1], tok };
     return m.t.picks.b.slice(u32, 1)[0];
+}
+
+/// The slice check (tf-mac-fitq-slice): layer i alone over a prompt chunk of `tokens` from the cache position, its
+pub fn chunkSlice(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const u32, i: usize, in: []const u8, out: []u8) !void {
+    const r = p.r;
+    const b = &p.b;
+    const n = tokens.len;
+    if (n == 0 or n > PMAX or in.len != n * WIDE * 2 or out.len != n * WIDE * 2) return error.SliceShape;
+    const a = m.state;
+    try p.prep(m, gpa, tokens, m.pos, m.ple.hist);
+    const cin_old = m.ple.cin.b.contents()[m.ple.cin.off..];
+    @memcpy(b.cin.b.contents()[b.cin.off..][0 .. PLE_TAIL * WIDE * 2], cin_old[0 .. PLE_TAIL * WIDE * 2]);
+    @memcpy(b.h[0].b.contents()[b.h[0].off..][0..in.len], in);
+    var s: Seg = .{ .p = p, .rows = n, .pos = m.pos, .ra = a, .rr = m.state_row, .wa = 1 - a, .cur = 0, .pending = false };
+    const cb = r.queue.commandBuffer();
+    r.begin(cb, if (r.serial) .serial else .concurrent);
+    try Prompt.segPre(&s, m, i);
+    try Prompt.segMixer(&s, m, i);
+    try Prompt.segPost(&s, m, i);
+    try r.callRows("q4_hc_norm_grouped#[10240]", n, &.{ b.h[s.cur], b.inj_m, b.ydown, b.wts, b.lg }, &.{ b.h[1 - s.cur], b.ssp }, null);
+    s.cur = 1 - s.cur;
+    if (p.fitq) |f| try f.joinStaging(); // the n-gram reads (layer 1) before the commit
+    try m.finish(cb);
+    if (p.fitq) |f| try f.check();
+    @memcpy(out, b.h[s.cur].b.contents()[b.h[s.cur].off..][0..out.len]);
+    m.state = 1 - a;
+    m.state_row = 0;
+    m.pos += n;
+    @memcpy(cin_old[0 .. PLE_TAIL * WIDE * 2], b.cin.b.contents()[b.cin.off + n * WIDE * 2 ..][0 .. PLE_TAIL * WIDE * 2]);
+    for (tokens) |tok| m.ple.hist = .{ m.ple.hist[1], tok };
 }
 
 pub fn chunkPair(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const u32, tp: *Tp2, marks: []const u32) !u32 {
@@ -332,8 +364,10 @@ pub fn mtpKeys(p: *Prompt, m: *Model, start: usize, nexts: []const u32, streams:
     const cb = r.queue.commandBuffer();
     r.begin(cb, if (r.serial) .serial else .concurrent);
     errdefer if (r.fsr != null) r.abort();
-    var ce: [2]variants.Const = undefined;
-    try r.callRows("mtp:qa_embed_rows@embed", n, &.{ b.mids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.emb}, try variants.oneRow(r, "mtp:qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w)));
+    if (m.fitq_embed) |fe| r.fitq.?.embed(r, fe, b.mids, n, b.emb) else {
+        var ce: [2]variants.Const = undefined;
+        try r.callRows("mtp:qa_embed_rows@embed", n, &.{ b.mids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.emb}, try variants.oneRow(r, "mtp:qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w)));
+    }
     try r.callRows("mtp:q4_rms_rows@mtp.enorm", n, &.{ b.emb, h.enorm, t.eps }, &.{b.branch}, null);
     if (p.mtp_w) |w| p.qmm(b.branch, w[1], D, D, n, b.aout, 0) else r.denseRows(b.branch, D, try h.fce.recorded(), n, b.aout);
     try r.callRows("mtp:q4_rms_rows@mtp.hnorm", n, &.{ streams, h.hnorm, t.eps }, &.{b.normed}, null);
@@ -349,4 +383,5 @@ pub fn mtpKeys(p: *Prompt, m: *Model, start: usize, nexts: []const u32, streams:
     r.enc.dispatchThreads(mtl.Size.of(512 * n, 1, 1), mtl.Size.of(256, 1, 1));
     try m.finish(cb);
     if (p.wide) |wd| try wd.check();
+    if (p.fitq) |f| try f.check();
 }

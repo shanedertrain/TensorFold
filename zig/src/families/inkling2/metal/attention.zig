@@ -120,7 +120,7 @@ pub fn prepTree(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: p
     prepLaunch(k.prep_tree, e, r, l, c, meta, raw, scales, q, rel, kv);
 }
 
-pub fn attend(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, stride: u32, slots: usize, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref) !void {
+pub fn attendScores(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, stride: u32, slots: usize, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref) !planning.Launch {
     const launch = try planning.attend(r, l, stride, slots);
     const scale: f32 = 1.0 / @sqrt(@as(f32, planning.head_dim));
     switch (launch.path) {
@@ -143,11 +143,20 @@ pub fn attend(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: pla
         },
     }
     e.dispatchGroups(mtl.Size.of(launch.grid[0], launch.grid[1], launch.grid[2]), mtl.Size.of(launch.threads, 1, 1));
-    e.barrier();
+    return launch;
+}
+
+pub fn attendMerge(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, launch: planning.Launch, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, pos: Ref, out: Ref) void {
     e.setPipeline(k.merge);
-    bind(e, &.{ part_o, part_ml, sink, gate, meta.pos, out }, 0);
+    bind(e, &.{ part_o, part_ml, sink, gate, pos, out }, 0);
     e.setValue(planning.MergeArgs{ .heads = r.heads, .window = l.window, .chunk = l.chunk, .c0 = 0, .chunks = launch.partials_rh, .subs = launch.subs }, 6);
     e.dispatchGroups(mtl.Size.of(launch.merge_grid[0], 1, 1), mtl.Size.of(planning.merge_threads, 1, 1));
+}
+
+pub fn attend(k: *const Kernels, e: mtl.ComputeEncoder, r: planning.Rows, l: planning.Layer, stride: u32, slots: usize, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref) !void {
+    const launch = try attendScores(k, e, r, l, stride, slots, meta, q, kv, rel, proj, part_o, part_ml);
+    e.barrier();
+    attendMerge(k, e, r, l, launch, part_o, part_ml, sink, gate, meta.pos, out);
 }
 
 fn fillBatchedSegs(e: mtl.ComputeEncoder, caches: []const BatchedCache, usage: usize, out: *[planning.max_batched_segments]planning.BatchedSeg) ![]const planning.BatchedSeg {

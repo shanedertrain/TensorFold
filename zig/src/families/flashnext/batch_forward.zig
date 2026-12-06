@@ -24,23 +24,27 @@ pub fn encode(e: *Engine, segs: []const Seg, rows: usize, ids: Buf, masks: ?*con
     try @import("rotary_cache.zig").prepare(r, t.log2base, t.pos8, rows);
     var cur: usize = 0;
     var ce: [2]variants.Const = undefined;
-    try variants.callAs(r, "qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{t.h[0]}, variants.width(&ce, "BITS", "GS", m.embed_w));
+    if (m.fitq_embed) |fe| r.fitq.?.embedStreams(r, fe, ids, rows, t.h[0]) else try variants.callAs(r, "qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{t.h[0]}, variants.width(&ce, "BITS", "GS", m.embed_w));
     for (0..fz.LAYERS) |i| {
         const l = &m.layers[i];
         if (i > 0) try m.grouped(t.h[cur], t.h[1 - cur]) else try r.call("q4_hc_norm_none#[10240]", &.{t.h[cur]}, &.{ t.h[1 - cur], t.ssp });
         cur = 1 - cur;
         if (i == 1) {
             const p = &m.ple;
-            var tabs: [2 + 3 * fz.GROUPS]Buf = undefined;
-            tabs[0] = t.ple_ids;
-            tabs[1] = p.starts;
-            for (p.tables, 0..) |b, j| tabs[2 + j] = b;
-            if (r.fsr) |stream| if (try stream.tables(r, t.ple_ids, rows)) |staged| {
-                tabs = staged;
-            };
-            var cp: [2]variants.Const = undefined;
-            try variants.callAs(r, "qa_ple_lookup@ple", rows, &tabs, &.{t.emb}, variants.width(&cp, "BITS", "GS", p.w));
-            if (p.scale) |sc| sc.apply(r.enc, t.emb, rows * fz.D, r.serial);
+            if (p.fitq) |tab| {
+                try r.fitq.?.ple(r, tab, t.ple_ids.b.slice(u32, 16 * rows), rows, t.emb);
+            } else {
+                var tabs: [2 + 3 * fz.GROUPS]Buf = undefined;
+                tabs[0] = t.ple_ids;
+                tabs[1] = p.starts;
+                for (p.tables, 0..) |b, j| tabs[2 + j] = b;
+                if (r.fsr) |stream| if (try stream.tables(r, t.ple_ids, rows)) |staged| {
+                    tabs = staged;
+                };
+                var cp: [2]variants.Const = undefined;
+                try variants.callAs(r, "qa_ple_lookup@ple", rows, &tabs, &.{t.emb}, variants.width(&cp, "BITS", "GS", p.w));
+                if (p.scale) |sc| sc.apply(r.enc, t.emb, rows * fz.D, r.serial);
+            }
             try m.lane(t.emb, fz.D, p.kv, "lane_qmm_bytes_grouped@ple.kv", t.kvp);
             const apart = together(r);
             for (segs) |g| {
@@ -97,7 +101,7 @@ pub fn encode(e: *Engine, segs: []const Seg, rows: usize, ids: Buf, masks: ?*con
         try m.hcProject(t.h[cur], l.mhc, "qa_hc_down@mhc", "qa_hc_up@mhc", t.inj_m);
         try r.router("q4_router_float@moe", t.mixed, l.router, t.rows, t.lg, rows);
         if (r.fsr) |stream| try stream.prepare(r, i, t.lg, t.rows, t.pick, t.wts, rows, t.mixed, if (i + 1 < fz.LAYERS) m.layers[i + 1].router else null, @import("fsr_runtime.zig").guarded(l.xw));
-        if (l.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows, l.xw) else if (gx_mod.sharedGroups(r, l.xw, rows, r.gx_shared)) r.gx.?.encode(r, t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows) else if (l.xw) |w| try variants.experts(r, "qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, w) else try r.experts("qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown);
+        if (l.fitq_ex) |fx| try r.fitq.?.experts(r, fx, r.fitq_work.?, t.mixed, t.lg, t.rows, t.pick, t.wts, rows, t.ydown) else if (l.tfq3) |*tl| tfq3.dispatch.moeDecode(r.tfq3.?, r, tl, t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows, l.xw) else if (gx_mod.sharedGroups(r, l.xw, rows, r.gx_shared)) r.gx.?.encode(r, t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, rows) else if (l.xw) |w| try variants.experts(r, "qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown, w) else try r.experts("qa_expert_gateup@moe.gate", "qa_expert_down_y@moe.down", t.mixed, t.lg, l.ex, t.act, t.pick, t.wts, t.rows, t.ydown);
         if (r.fsr) |stream| try stream.after(r);
     }
     try m.grouped(t.h[cur], t.h[1 - cur]);

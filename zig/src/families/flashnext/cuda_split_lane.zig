@@ -6,11 +6,16 @@ const Layer = @import("cuda_prompt_load.zig").Layer;
 const dims = wt.dims;
 const out_sk = wt.out_sk;
 
-/// Write full FP32 output rows into part without adding partial products across ranks.
+/// Write full FP32 output rows into part without adding partial products across ranks. Two cards split by heads
 pub fn out(self: anytype, x: u64, xs: u64, lw: *const Layer) !usize {
     const s = self.s;
     const n = self.rows;
-    const cut = lw.dense_cut orelse return self.lane(x, xs, lw.out, s.dummy, s.part, n, out_sk);
+    if (self.m.tp2) |t| if (!lw.heads.eql(.full)) return @import("cuda_tp2.zig").out(self, t, x, lw);
+    const cut = lw.dense_cut orelse {
+        if (comptime @hasField(@TypeOf(self.*), "out_bf16")) if (self.out_bf16)
+            return self.lane(x, xs, lw.out, self.k.fitq.?.ybf, s.dummy, n, 1);
+        return self.lane(x, xs, lw.out, s.dummy, s.part, n, out_sk);
+    };
     const native = lw.out.native orelse return error.UnexpectedTensor;
     const c = self.m.collective orelse return error.TensorParallelUnavailable;
     if (n == 0 or n > s.cap or !lw.heads.eql(.half) or cut.width() != dims / 2 or

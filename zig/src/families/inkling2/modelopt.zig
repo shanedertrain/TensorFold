@@ -2,7 +2,9 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const experts = @import("experts.zig");
+const ops = @import("ops.zig");
 const core = @import("core");
+const fitq_fuse = @import("loop_fitq_fuse.zig");
 
 pub const Format = enum(i32) { nvfp4 = 0, mxfp8 = 1 };
 pub const max_slots = 32;
@@ -45,7 +47,15 @@ pub const Kernels = struct {
     decode: cuda.Function,
     prompt: cuda.Function,
     act: cuda.Function,
+    act_split: cuda.Function,
+    act_split_fast: cuda.Function,
+    pad_slots: cuda.Function,
     combine: cuda.Function,
+    combine_f32: cuda.Function,
+    combine_f32_fast: cuda.Function,
+    fitq_rms_rot256: cuda.Function,
+    fitq_mix_rot256: cuda.Function,
+    fitq_fuse: fitq_fuse.Kernels,
     resident: usize,
 
     pub fn load(d: *const cuda.Driver, sms: usize) !Kernels {
@@ -58,13 +68,107 @@ pub const Kernels = struct {
             .decode = decode,
             .prompt = try mod.function("tf_ink2moe_prompt_up"),
             .act = try mod.function("tf_ink2moe_act"),
+            .act_split = try mod.function("tf_ink2moe_act_split"),
+            .act_split_fast = try mod.function("tf_ink2moe_act_split_fast"),
+            .pad_slots = try mod.function("tf_ink2moe_pad_slots"),
             .combine = try mod.function("tf_ink2moe_combine"),
+            .combine_f32 = try mod.function("tf_ink2moe_combine_f32"),
+            .combine_f32_fast = try mod.function("tf_ink2moe_combine_f32_fast"),
+            .fitq_rms_rot256 = try mod.function("tf_ink2_fitq_rms_rot256"),
+            .fitq_mix_rot256 = try mod.function("tf_ink2_fitq_mix_rot256"),
+            .fitq_fuse = try fitq_fuse.Kernels.resolve(mod),
             .resident = @max(1, try decode.occupancy(128, 0)) * sms,
         };
     }
 
     pub fn unload(k: *Kernels) void {
         k.mod.unload();
+    }
+
+    /// Contiguous [rows][2*width] gate-then-up softcapped SwiGLU for FITQ experts.
+    pub fn actSplit(k: *const Kernels, s: cuda.Stream, gu: u64, out: u64, rows: u32, width: u32, caps: experts.Caps) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ gu, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(width)));
+        a.add(caps.gate);
+        a.add(caps.up);
+        const n = @as(usize, rows) * width;
+        try cuda.launch.launch(k.act_split, .{ .grid = .{ .x = @intCast((n + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// Vectorized 4-wide [rows][2*width] softcapped SwiGLU (bit-exact with actSplit).
+    pub fn actSplitFast(k: *const Kernels, s: cuda.Stream, gu: u64, out: u64, rows: u32, width: u32, caps: experts.Caps) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ gu, out }) |v| a.add(v);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(width)));
+        a.add(caps.gate);
+        a.add(caps.up);
+        try cuda.launch.launch(k.act_split_fast, .{ .grid = .{ .x = @intCast((@as(usize, width) + 511) / 512), .y = rows, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+    }
+
+    /// Pad [rows][topk] picks/weights to [rows][topk+1] with (sentinel=n_experts, 0) for FITQ grouped MoE.
+    pub fn padSlots(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, pick_out: u64, wts_out: u64, rows: usize, topk: usize, sentinel: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ pick, wts, pick_out, wts_out }) |v| a.add(v);
+        a.add(i32d(rows));
+        a.add(i32d(topk));
+        a.add(i32d(sentinel));
+        const n = rows * (topk + 1);
+        try cuda.launch.launch(k.pad_slots, .{ .grid = .{ .x = @intCast((n + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// Weighted ascending-expert combine over BF16 [rows][slots][hidden] outputs.
+    pub fn combineSlots(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, ey: u64, out: u64, rows: usize, hidden: usize, slots: usize, n_experts: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ pick, wts, ey, out }) |v| a.add(v);
+        for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(n_experts) }) |v| a.add(v);
+        const count = rows * hidden;
+        try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// Weighted ascending-expert combine over FP32 [rows][slots][hidden] outputs from FITQ grouped MoE.
+    pub fn combineSlotsF32(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, ey: u64, out: u64, rows: usize, hidden: usize, slots: usize, n_experts: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ pick, wts, ey, out }) |v| a.add(v);
+        for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(n_experts) }) |v| a.add(v);
+        const count = rows * hidden;
+        try cuda.launch.launch(k.combine_f32, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// Warp-sorted float4 ascending-expert combine over FP32 [rows][slots][hidden] (64t, 9 CTAs/row, bit-exact).
+    pub fn combineSlotsF32Fast(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, ey: u64, out: u64, rows: usize, hidden: usize, slots: usize, n_experts: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ pick, wts, ey, out }) |v| a.add(v);
+        for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(n_experts) }) |v| a.add(v);
+        try cuda.launch.launch(k.combine_f32_fast, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((hidden + 255) / 256), .z = 1 }, .block = .{ .x = 64 } }, s, &a);
+    }
+
+    /// Fused MLP FP32->BF16 RMSNorm + FITQ rot_256_8 producer (writes normalized BF16 + INT8 xin, bit-exact).
+    pub fn fitqRmsRot256(k: *const Kernels, s: cuda.Stream, in_f32: u64, w: u64, out: u64, rows: usize, c: usize, eps: f32, isign: u64, xin: cuda.fitq.host.Rows) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ in_f32, w, out }) |v| a.add(v);
+        a.add(i32d(c));
+        a.add(eps);
+        a.add(isign);
+        a.add(xin.xq);
+        a.add(@as(i32, @intCast(xin.ldx)));
+        a.add(xin.amax);
+        a.add(xin.sum);
+        try cuda.launch.launch(k.fitq_rms_rot256, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 } }, s, &a);
+    }
+
+    /// Fused MLP residual mix (nq=1, n<=5) + FITQ rot_256_8 producer (writes normalized BF16 + INT8 xin, bit-exact).
+    pub fn fitqMixRot256(k: *const Kernels, s: cuda.Stream, m: ops.MixArgs, isign: u64, xin: cuda.fitq.host.Rows) !void {
+        var a: cuda.Args = .{};
+        a.add(m);
+        a.add(isign);
+        a.add(xin.xq);
+        a.add(@as(i32, @intCast(xin.ldx)));
+        a.add(xin.amax);
+        a.add(xin.sum);
+        try cuda.launch.launch(k.fitq_mix_rot256, .{ .grid = .{ .x = @intCast(m.rows), .y = 1, .z = 1 }, .block = .{ .x = 512 } }, s, &a);
     }
 };
 

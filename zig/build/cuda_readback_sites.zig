@@ -42,8 +42,8 @@ pub const sites = [_]Site{
         .out = "std.mem.sliceAsBytes(dst)[0..dst.len]",
     },
     .{
-        .path = "zig/src/families/flashnext/cuda_prompt.zig",
-        .source = @embedFile("../src/families/flashnext/cuda_prompt.zig"),
+        .path = "zig/src/families/flashnext/cuda_prompt_round.zig",
+        .source = @embedFile("../src/families/flashnext/cuda_prompt_round.zig"),
         .ordinal = 1,
         .setup = "const d = &rig.d; const vocab: usize = 17; const q = .{ .logits = rig.dest(u8, vocab * 2) }; const out = rig.src; const r: usize = 2;",
         .at = "out + r * vocab * 2",

@@ -63,6 +63,19 @@ pub fn mxfp8(out: []u16, codes: []const u8, scales: []const u8, n: usize, k: usi
     };
 }
 
+/// bf16 [n, k] of a FITQ int8row linear: (u8 - 128) * f16(scale[row]) rounded once to bf16 (SPEC §5.3).
+pub fn int8Row(out: []u16, u: []const u8, scales: []const u8, n: usize, k: usize) void {
+    for (0..n) |r| {
+        const s: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, scales[r * 2 ..][0..2], .little))));
+        const src = u[r * k ..][0..k];
+        const dst = out[r * k ..][0..k];
+        for (src, dst) |byte, *v| {
+            const q: f32 = @floatFromInt(@as(i32, byte) - 128);
+            v.* = convert.bf16(q * s);
+        }
+    }
+}
+
 fn bf16Value(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
@@ -139,4 +152,21 @@ test "Qwen tower weights: MXFP8 against hand-decoded values" {
     mxfp8(&out, &codes, &.{ 255, 0 }, 2, 32);
     try std.testing.expect(std.math.isNan(bf16Value(out[0])));
     try std.testing.expectEqual(@as(u16, 0x0040), out[33]);
+}
+
+test "Qwen tower weights: FITQ int8row decodes (u8 - 128) * f16_scale to bf16" {
+    const u = [_]u8{ 128, 129, 127, 255, 0, 130, 126, 200 };
+    var scales: [4]u8 = undefined;
+    std.mem.writeInt(u16, scales[0..2], @bitCast(@as(f16, 0.5)), .little);
+    std.mem.writeInt(u16, scales[2..4], @bitCast(@as(f16, 2.0)), .little);
+    var out: [8]u16 = undefined;
+    int8Row(&out, &u, &scales, 2, 4);
+    try std.testing.expectEqual(@as(f32, 0.0), bf16Value(out[0]));
+    try std.testing.expectEqual(@as(f32, 0.5), bf16Value(out[1]));
+    try std.testing.expectEqual(@as(f32, -0.5), bf16Value(out[2]));
+    try std.testing.expectEqual(@as(f32, 63.5), bf16Value(out[3]));
+    try std.testing.expectEqual(@as(f32, -256.0), bf16Value(out[4]));
+    try std.testing.expectEqual(@as(f32, 4.0), bf16Value(out[5]));
+    try std.testing.expectEqual(@as(f32, -4.0), bf16Value(out[6]));
+    try std.testing.expectEqual(@as(f32, 144.0), bf16Value(out[7]));
 }

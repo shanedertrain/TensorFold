@@ -6,6 +6,7 @@ const config = @import("config.zig");
 const plan_ = @import("plan.zig");
 const modelopt = @import("modelopt.zig");
 const weights = @import("weights.zig");
+const loop_fitq = @import("loop_fitq.zig");
 
 pub const Controller = weights.Controller;
 pub const Attention = weights.Attention;
@@ -37,6 +38,7 @@ pub const Weights = struct {
     cross_qm: u64 = 0,
     cross_kv: u64 = 0,
     layers: []Layer = &.{},
+    fitq: ?loop_fitq.Weights = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     tfq3_tables: ?cuda.DeviceBuffer = null,
     tfq4_tables: ?cuda.tfq4.UploadedTables = null,
@@ -48,6 +50,7 @@ pub const Weights = struct {
     }
 
     pub fn deinit(w: *Weights) void {
+        if (w.fitq) |*f| f.deinit();
         for (w.tfq3_layers.items) |*l| l.deinit();
         w.tfq3_layers.deinit(w.gpa);
         if (w.tfq4_tables) |*t| t.free();
@@ -69,9 +72,14 @@ const Loader = struct {
     d: *const cuda.Driver,
     io: ?std.Io,
     dir: ?[]const u8,
+    is_fitq: bool = false,
 
     pub fn experts(l: *Loader, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, i: u32, out: *Layer) !void {
         out.tfq3_experts = null;
+        if (l.is_fitq) {
+            out.experts = std.mem.zeroes(modelopt.Layer);
+            return;
+        }
         if (p.layers[i].precision == .tfq3) {
             out.experts = std.mem.zeroes(modelopt.Layer);
             var fname_buf: [32]u8 = undefined;
@@ -122,13 +130,34 @@ const Loader = struct {
     pub fn tensor(l: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, args: anytype, dtype: core.safetensors.DType, dims: []const usize) !u64 {
         var buf: [256]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, fmt, args);
+        if (l.is_fitq and isFitqManaged(name)) return 0;
         return l.put((try ck.expect(name, dtype, dims)).bytes);
     }
 };
 
-const checkpointBytes = weights.checkpointBytes;
+fn isFitqManaged(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "model.llm.embed.weight") or std.mem.eql(u8, name, "model.llm.unembed.weight")) return true;
+    inline for (.{ ".attn.wq_du.weight", ".attn.wk_dv.weight", ".attn.wv_dv.weight", ".attn.wr_du.weight", ".attn.wo_ud.weight", ".attn.gate_attn.weight" }) |suf| {
+        if (std.mem.endsWith(u8, name, suf)) return true;
+    }
+    return false;
+}
 
-/// Load every text tensor, including all four controller triplets and both cross-pass query matrices.
+fn checkpointBytes(ck: *const core.Checkpoint) !usize {
+    var total: usize = 0;
+    for (ck.files.items) |file| for (file.names.keys(), file.names.values()) |name, entry| {
+        if (!std.mem.startsWith(u8, name, "model.llm.")) continue;
+        if (ck.records) |idx| {
+            const r = idx.find(name) orelse continue;
+            if (r.kind != .exact or isFitqManaged(name)) continue;
+        }
+        const padded = std.mem.alignForward(usize, entry.end - entry.begin, 256);
+        total = try std.math.add(usize, total, padded);
+    };
+    return total;
+}
+
+/// Load every text tensor (ModelOpt NVFP4/MXFP8 or FITQ 1.0 exact parts; coded parts via loop_fitq.load).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan) !Weights {
     return loadImpl(gpa, null, d, ck, c, p, null);
 }
@@ -140,14 +169,15 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ck: *
 
 fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, dir_opt: ?[]const u8) !Weights {
     if (c.text.loop == null) return error.Inkling2LoopRequired;
+    const is_fitq = ck.records != null;
     var any_tfq3 = false;
-    for (p.layers[0..c.text.layers]) |layer| {
+    if (!is_fitq) for (p.layers[0..c.text.layers]) |layer| {
         switch (layer.precision) {
             .nvfp4, .mxfp8 => {},
             .tfq3 => any_tfq3 = true,
             .exl3 => return error.UnsupportedExpertFormat,
         }
-    }
+    };
     if (any_tfq3 and (io_opt == null or dir_opt == null)) return error.UnsupportedExpertFormat;
     const total = try checkpointBytes(ck);
     var arena = try cuda.DeviceBuffer.alloc(d, @max(total, 256));
@@ -172,7 +202,7 @@ fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: 
     w.layers = try gpa.alloc(Layer, c.text.layers);
     w.attn_queries = try gpa.alloc(u64, c.text.layers);
     w.mlp_queries = try gpa.alloc(u64, c.text.layers);
-    var l: Loader = .{ .w = &w, .arena = arena, .d = d, .io = io_opt, .dir = dir_opt };
+    var l: Loader = .{ .w = &w, .arena = arena, .d = d, .io = io_opt, .dir = dir_opt, .is_fitq = is_fitq };
     try weights.fill(&l, ck, c, p);
     return w;
 }

@@ -84,6 +84,13 @@ pub const Job = struct {
         if (cancelled) cache.interrupted(job.host, job, s, at) else cache.keep(job.host, job, s, at);
     }
 
+    /// The backend stands at a finished reply's end (Reuse.end): the cache keeps that state for the next turn.
+    pub fn keptEnd(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
+        const job: *Job = @ptrCast(@alignCast(ptr));
+        job.reported();
+        @import("lane_cache_queue.zig").keepEnd(job.host, job, s, at);
+    }
+
     /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
     pub fn reported(job: *Job) void {
         const e = job.entry orelse return;

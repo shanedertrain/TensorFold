@@ -77,7 +77,7 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
         return .{ .streams = paged.lanes, .paged = paged, .layout = l, .slots = slots, .planned = if (slots != null) planned else null, .extra_device = if (host > 0) try @import("cuda_kv_host.zig").deviceBytes(l) else 0 };
     }
     // --parallel caps the streams; each request reserves its own bytes (a family that allocates per request)
-    if (ledger.wanted(F, loaded, b.stream_bytes)) {
+    if (ledger.wanted(F, loaded, b.stream_bytes, o.tp)) {
         var short: ?ledger.Short = null;
         const p = ledger.plan(F, loaded, o, .{ .room = b.room, .context = b.window, .host_budget = b.host_budget, .host_cache = b.host_cache }, &short) orelse {
             problem.* = try std.fmt.allocPrint(a, no_stream, .{ b.window, toGib(short.?.one_full +| short.?.scratch), toGib(b.room), toGib(b.model), toGib(b.reserve), b.low });

@@ -43,6 +43,13 @@ const CacheTri = struct {
     }
 
     pub fn attnFused(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+    pub fn attnFused2(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+    pub fn rows2Usable(_: @This(), _: anytype) bool {
+        return false;
+    }
+    pub fn mergeGateGlue(_: @This()) ?*const @import("cuda_glue.zig").Glue {
+        return null;
+    }
 };
 
 fn cacheBuffer(driver: *cuda.Driver, bytes: []u8) cuda.DeviceBuffer {
@@ -57,6 +64,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
     driver.api.cuLaunchKernel = CacheTri.launch;
     var k: B.Kernels = undefined;
     k.select = .{ .d = &driver, .handle = @ptrFromInt(1) };
+    k.select_fast = k.select;
     var s: B.Scratch = undefined;
     s.inv = 0;
     s.dummy = 0;
@@ -156,7 +164,7 @@ const PieceScratch = struct {
     native_part: u64 = 0,
 };
 
-const PieceKernels = struct { native_lane: cuda.qmmf.Lane };
+const PieceKernels = struct { native_lane: cuda.qmmf.Lane, fitq: @FieldType(B.Kernels, "fitq") = null };
 
 const PiecePass = struct {
     s: *PieceScratch,
@@ -191,13 +199,20 @@ const PiecePass = struct {
 const PieceTri = struct {
     pub fn embedDense(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn embed(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
+    pub fn embedRows(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn rmsnorm(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn addStreams(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
     pub fn hcWriteback(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
 };
 
 const PieceEngine = struct {
-    table: struct { dense: bool = false, w: struct { ptr: u64 = 0 } = .{}, s: struct { ptr: u64 = 0 } = .{}, b: struct { ptr: u64 = 0 } = .{} },
+    table: struct {
+        dense: bool = false,
+        w: struct { ptr: u64 = 0 } = .{},
+        s: struct { ptr: u64 = 0 } = .{},
+        b: struct { ptr: u64 = 0 } = .{},
+        pub fn view(_: @This()) void {}
+    },
     stream: *const cuda.Stream,
 };
 
@@ -213,6 +228,7 @@ test "Flash Next MTP lean prefill: d.out and dlogits poison survives with identi
     var engine: PieceEngine = .{ .table = .{}, .stream = &stream };
     var head: mtp.Head = undefined;
     head.draft.native = null;
+    head.draft.fitq = null;
     const owner: PieceOwner = .{ .e = &engine, .tri = .{}, .h = &head };
     var scratch: PieceScratch = .{};
     var kernels: PieceKernels = undefined;
