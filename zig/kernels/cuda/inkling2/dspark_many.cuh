@@ -70,10 +70,43 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk_many(QkArgs a, c
     vc[o + i + 64] = v[i + 64];
 }
 
+// Same as tf_ink2_dsp_qk_many, writing K/V to symmetric int8 + fp16 scale caches [hk][ring][128] + [hk][ring].
+extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk_many_i8(QkArgs a, const DspStream* __restrict__ st,
+                                                                        const int* __restrict__ at, int layer) {
+    using namespace ink2d;
+    __shared__ float sh[32];
+    const int row = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const bool isq = h < a.hq;
+    const uint16_t* x = a.x + row * a.ld + static_cast<long long>(h) * kD;
+    const float x0 = bf(x[i]), x1 = bf(x[i + 64]);
+    const float inv = 1.0f / sqrtf(blockSum(x0 * x0 + x1 * x1, sh) / kD + a.eps);
+    const uint16_t* w = isq ? a.qw : a.kw;
+    const float y0 = bfr(x0 * inv * bf(w[i])), y1 = bfr(x1 * inv * bf(w[i + 64]));
+    const int pos = at[2 * row + 1];
+    const float f = static_cast<float>(pos) * (1.0f / powf(a.theta, static_cast<float>(2 * i) / kD));
+    const float co = cosf(f), si = sinf(f);
+    const uint16_t o0 = tobf(y0 * co - y1 * si), o1 = tobf(y1 * co + y0 * si);
+    if (isq) {
+        uint16_t* q = a.q + (static_cast<size_t>(row) * a.hq + h) * kD;
+        q[i] = o0;
+        q[i + 64] = o1;
+        return;
+    }
+    const DspStream& s = st[at[2 * row]];
+    uint16_t* kc = s.kc[layer];
+    uint16_t* vc = s.vc[layer];
+    const int j = h - a.hq;
+    const int slot = pos % a.ring;
+    storeHeadI8_64(kc, a.hk, a.ring, j, slot, bf(o0), bf(o1), i, sh);
+    const uint16_t* v = a.x + row * a.ld + static_cast<long long>(a.hq + a.hk + j) * kD;
+    storeHeadI8_64(vc, a.hk, a.ring, j, slot, bf(v[i]), bf(v[i + 64]), i, sh);
+}
+
 // tf_ink2_dsp_attn for every stream block (blockIdx.z), split across (kv_head, q_row) in blockIdx.y.
-// Tensor-Core m16n8k16 (bf16 -> f32) with cp.async K/V tiles (kKeys=64, 128 threads, g <= 8).
-extern "C" __global__ void __launch_bounds__(128) tf_ink2_dsp_attn_many(AttnArgs a, const DspStream* __restrict__ st, int layer,
-                                                                        int maxc) {
+// Tensor-Core m16n8k16 (bf16 -> f32) with cp.async BF16 or dequantized INT8 K/V tiles (kKeys=64, 128 threads, g <= 8).
+template <bool kInt8>
+__device__ __forceinline__ void tf_ink2_dsp_attn_many_impl(AttnArgs a, const DspStream* __restrict__ st, int layer,
+                                                           int maxc) {
     using namespace ink2d;
     constexpr int kKeys = 64;
     constexpr int kPad = kD + 8;  // 136
@@ -125,20 +158,46 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_dsp_attn_many(AttnArgs
     float m = -INFINITY, l = 0.0f;
     const float scale_l2e = a.scale * kLog2e;
 
+    const uint8_t* kq_head = kInt8 ? ink2kv8::qHeadPtr(kc, 0, a.ring, j) : nullptr;
+    const uint16_t* ks_head = kInt8 ? ink2kv8::sHeadPtr(kc, 0, a.hk, a.ring, j) : nullptr;
+    const uint8_t* vq_head = kInt8 ? ink2kv8::qHeadPtr(vc, 0, a.ring, j) : nullptr;
+    const uint16_t* vs_head = kInt8 ? ink2kv8::sHeadPtr(vc, 0, a.hk, a.ring, j) : nullptr;
+
     for (int kt = k0; kt < k1; kt += kKeys) {
         const int nk = min(kKeys, k1 - kt);
         const int n_pad16 = (nk + 15) & ~15;
         const int n_u = n_pad16 >> 4;
-        for (int e = tid; e < n_pad16 * (kD / 8); e += 128) {
-            const int key = e >> 4, col = (e & 15) * 8;
-            const bool ok_k = key < nk;
-            const size_t at = (static_cast<size_t>((kt + (ok_k ? key : 0)) % a.ring) * a.hk + j) * kD + col;
-            qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
-            qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
+        if constexpr (kInt8) {
+            for (int e = tid; e < n_pad16 * (kD / 8); e += 128) {
+                const int key = e >> 4, col = (e & 15) * 8;
+                const bool ok_k = key < nk;
+                uint4 kb = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vb = make_uint4(0u, 0u, 0u, 0u);
+                if (ok_k) {
+                    const size_t slot = static_cast<size_t>((kt + key) % a.ring);
+                    const float ksc = __half2float(__ushort_as_half(__ldg(ks_head + slot)));
+                    const float vsc = __half2float(__ushort_as_half(__ldg(vs_head + slot)));
+                    const uint2 kq8 = __ldg(reinterpret_cast<const uint2*>(kq_head + slot * kD + col));
+                    const uint2 vq8 = __ldg(reinterpret_cast<const uint2*>(vq_head + slot * kD + col));
+                    kb = ink2kv8::deq8ToBf16(kq8, ksc);
+                    vb = ink2kv8::deq8ToBf16(vq8, vsc);
+                }
+                *reinterpret_cast<uint4*>(ks + key * kPad + col) = kb;
+                *reinterpret_cast<uint4*>(vs + key * kPad + col) = vb;
+            }
+            __syncthreads();
+        } else {
+            for (int e = tid; e < n_pad16 * (kD / 8); e += 128) {
+                const int key = e >> 4, col = (e & 15) * 8;
+                const bool ok_k = key < nk;
+                const size_t at = (static_cast<size_t>((kt + (ok_k ? key : 0)) % a.ring) * a.hk + j) * kD + col;
+                qmm_frag::cp16z(ks + key * kPad + col, kc + at, ok_k);
+                qmm_frag::cp16z(vs + key * kPad + col, vc + at, ok_k);
+            }
+            qmm_frag::commit();
+            qmm_frag::wait<0>();
+            __syncthreads();
         }
-        qmm_frag::commit();
-        qmm_frag::wait<0>();
-        __syncthreads();
 
         float sc[2][2];
         float mx_w = -INFINITY;
@@ -239,6 +298,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_dsp_attn_many(AttnArgs
             pml[rh * 2 + 1] = l;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_dsp_attn_many(AttnArgs a, const DspStream* __restrict__ st, int layer,
+                                                                        int maxc) {
+    tf_ink2_dsp_attn_many_impl<false>(a, st, layer, maxc);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_dsp_attn_many_i8(AttnArgs a, const DspStream* __restrict__ st, int layer,
+                                                                           int maxc) {
+    tf_ink2_dsp_attn_many_impl<true>(a, st, layer, maxc);
 }
 
 // tf_ink2_dsp_merge for every stream (blockIdx.y): its chunks folded in order into its block's rows of out.

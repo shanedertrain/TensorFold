@@ -76,10 +76,23 @@ pub const Geometry = struct {
         return if (g.local[layer]) g.window + rows else globalRing(capacity);
     }
 
+    /// Bytes for one K or V cache buffer of `layer` (`kv_int8` stores global layers as symmetric int8 + fp16 scale).
+    pub fn layerBytes(g: Geometry, layer: usize, capacity: u32, kv_int8: bool) usize {
+        const ring: usize = g.ringFor(layer, capacity);
+        if (kv_int8 and !g.local[layer]) {
+            return ring * (g.kv + g.kv_heads * 2);
+        }
+        return ring * g.kv * 2;
+    }
+
+    pub fn streamBytesWithOpts(g: Geometry, capacity: u32, kv_int8: bool) usize {
+        var total: usize = g.hidden * 2;
+        for (0..g.layers) |i| total += 2 * g.layerBytes(i, capacity, kv_int8);
+        return total;
+    }
+
     pub fn streamBytes(g: Geometry, capacity: u32) usize {
-        var kv_slots: usize = 0;
-        for (0..g.layers) |i| kv_slots += g.ringFor(i, capacity);
-        return 2 * kv_slots * g.kv * 2 + g.hidden * 2;
+        return g.streamBytesWithOpts(capacity, false);
     }
 };
 
@@ -274,16 +287,22 @@ pub const Context = struct {
     rings: [max_layers]u32 = @splat(0),
     global_ring: u32 = 0,
     limit: u32,
+    kv_int8: bool = false,
     newest: DeviceBuffer,
     from: u64 = 0,
     end: u64 = 0,
 
     pub fn init(d: *const cuda.Driver, g: Geometry, capacity: u32) !Context {
+        return initWithOpts(d, g, capacity, false);
+    }
+
+    pub fn initWithOpts(d: *const cuda.Driver, g: Geometry, capacity: u32, kv_int8: bool) !Context {
         if (capacity == 0 or capacity > std.math.maxInt(u32) - rows) return error.DSparkContextFull;
         var c: Context = .{
             .g = g,
             .global_ring = globalRing(capacity),
             .limit = capacity,
+            .kv_int8 = kv_int8,
             .newest = undefined,
         };
         for (0..g.layers) |i| c.rings[i] = g.ringFor(i, capacity);
@@ -293,8 +312,9 @@ pub const Context = struct {
             c.v[i].free();
         };
         for (0..g.layers) |i| {
-            c.k[i] = try DeviceBuffer.alloc(d, @as(usize, c.rings[i]) * g.kv * 2);
-            c.v[i] = DeviceBuffer.alloc(d, @as(usize, c.rings[i]) * g.kv * 2) catch |e| {
+            const bytes = g.layerBytes(i, capacity, kv_int8);
+            c.k[i] = try DeviceBuffer.alloc(d, bytes);
+            c.v[i] = DeviceBuffer.alloc(d, bytes) catch |e| {
                 c.k[i].free();
                 return e;
             };
@@ -331,3 +351,32 @@ pub const Target = struct {
     fitq_s: ?*const loop_fitq.Scratch = null,
 };
 pub const Head = @import("dspark_head.zig").Head;
+
+test "dspark geometry: global KV INT8 halves global layer bytes while leaving local SWA layers BF16" {
+    var g: Geometry = .{
+        .hidden = 4608,
+        .layers = 5,
+        .q_heads = 48,
+        .kv_heads = 8,
+        .query = 48 * 128,
+        .kv = 8 * 128,
+        .inter = 18432,
+        .taps_n = 8,
+        .window = 1024,
+        .rope_theta = 1_000_000.0,
+    };
+    g.local[0] = true;
+    g.local[1] = true;
+    g.local[2] = false;
+    g.local[3] = true;
+    g.local[4] = true;
+    // Local layer unchanged under kv_int8.
+    try std.testing.expectEqual(@as(usize, (1024 + 8) * 1024 * 2), g.layerBytes(0, 131_072, false));
+    try std.testing.expectEqual(@as(usize, (1024 + 8) * 1024 * 2), g.layerBytes(0, 131_072, true));
+    // Global layer 2: BF16 = 131080 * 2048 B/tensor; INT8 = 131080 * 1040 B/tensor (130 B/head).
+    try std.testing.expectEqual(@as(usize, 131_080 * 2048), g.layerBytes(2, 131_072, false));
+    try std.testing.expectEqual(@as(usize, 131_080 * 1040), g.layerBytes(2, 131_072, true));
+    const bf16_131k = g.streamBytes(131_072);
+    const i8_131k = g.streamBytesWithOpts(131_072, true);
+    try std.testing.expectEqual(bf16_131k - 2 * 131_080 * (2048 - 1040), i8_131k);
+}

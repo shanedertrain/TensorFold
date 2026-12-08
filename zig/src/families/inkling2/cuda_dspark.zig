@@ -32,6 +32,7 @@ pub const Drafter = struct {
     target: *engine.Model,
     kernels: *engine.Kernels,
     context: u32,
+    kv_i8: bool = false,
     lane: cuda.qmmf.Lane,
     weights: dspark.Weights,
     head: dspark.Head,
@@ -55,14 +56,23 @@ pub const Drafter = struct {
         errdefer weights.deinit(gpa);
         var lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10);
         errdefer lane.unload();
-        const head = try dspark.Head.init(gpa, d, &weights, &kernels.draft.?, &kernels.glue, .{
+        const kv_i8: bool = if (std.c.getenv("TF_INKLING2_DSPARK_KV_INT8")) |raw|
+            !std.mem.eql(u8, std.mem.span(raw), "0")
+        else
+            target.kv_int8;
+        if (kv_i8) std.log.info("inkling2 DSpark CUDA: global KV INT8 enabled (context={d}, kv={d} MiB/stream, partials={d} MiB/stream)", .{
+            target.context,
+            g.streamBytesWithOpts(@intCast(target.context), true) / (1024 * 1024),
+            dspark.Head.partialsPerStreamBytes(g, target.context) / (1024 * 1024),
+        });
+        const head = try dspark.Head.initWithOpts(gpa, d, &weights, &kernels.draft.?, &kernels.glue, .{
             .w = target.w,
             .lane = &lane,
             .unembed = weights.unembed,
             .fitq_k = if (use_fitq) &kernels.fitq.?.fitq else null,
             .loop_k = &kernels.loop,
             .fitq_s = if (use_fitq) &target.fitq.? else null,
-        }, target.context);
+        }, target.context, kv_i8);
         out.* = .{
             .gpa = gpa,
             .target = target,
@@ -70,6 +80,7 @@ pub const Drafter = struct {
             .d = d,
             .s = s,
             .context = @intCast(target.context),
+            .kv_i8 = kv_i8,
             .lane = lane,
             .weights = weights,
             .head = head,
@@ -102,8 +113,9 @@ pub const Drafter = struct {
         out.gpa.destroy(out);
     }
 
-    pub fn reserve(_: *Drafter, streams: u32) !void {
+    pub fn reserve(out: *Drafter, streams: u32) !void {
         if (streams > engine.max_slots) return error.Inkling2TooManyStreams;
+        try out.head.reservePartials(streams);
     }
 
     pub fn drafter(out: *Drafter) dr.Drafter {
@@ -179,8 +191,12 @@ pub const Drafter = struct {
         }
         try out.target.reset(out.s);
         // Time one graphed draft block at defaultDepth on a scratch context
-        var ctx = try dspark.Context.init(out.d, out.weights.g, @min(out.context, 1024));
+        var ctx = try dspark.Context.initWithOpts(out.d, out.weights.g, @min(out.context, 1024), out.kv_i8);
         defer ctx.deinit();
+        for (0..out.weights.g.layers) |li| {
+            try out.d.check(out.d.api.cuMemsetD8Async(ctx.k[li].ptr, 0, ctx.k[li].len, out.s.handle), "cuMemsetD8Async");
+            try out.d.check(out.d.api.cuMemsetD8Async(ctx.v[li].ptr, 0, ctx.v[li].len, out.s.handle), "cuMemsetD8Async");
+        }
         ctx.from = 0;
         ctx.end = 1;
         const d_k = out.defaultDepth();
@@ -205,7 +221,7 @@ pub const Drafter = struct {
             .plain_streams = 4,
             .fixed_block = false,
             .batched = true,
-            .stream_bytes = out.weights.g.streamBytes(out.context),
+            .stream_bytes = out.weights.g.streamBytesWithOpts(out.context, out.kv_i8) + dspark.Head.partialsPerStreamBytes(out.weights.g, out.context),
             .window_costs = out.costs[0..out.costs_n],
         };
     }
@@ -216,7 +232,7 @@ pub const Drafter = struct {
         if (out.entries.count() >= engine.max_slots) return error.Inkling2TooManyStreams;
         const entry = try out.gpa.create(Entry);
         errdefer out.gpa.destroy(entry);
-        entry.* = .{ .context = try dspark.Context.init(out.d, out.weights.g, out.context) };
+        entry.* = .{ .context = try dspark.Context.initWithOpts(out.d, out.weights.g, out.context, out.kv_i8) };
         errdefer entry.context.deinit();
         try out.entries.put(out.gpa, stream, entry);
     }

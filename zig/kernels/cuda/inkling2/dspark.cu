@@ -5,6 +5,7 @@
 #include "common/dspark_pick.cuh"
 #include "common/reduce.cuh"
 #include "common/qmm_frag.cuh"
+#include "inkling2/kv_int8_p5.cuh"
 
 namespace ink2d {
 
@@ -29,6 +30,38 @@ __device__ __forceinline__ float blockSum(float v, float* sh) {
     __syncthreads();
     const float t = lane < nw ? sh[lane] : 0.0f;
     return __shfl_sync(0xffffffffu, tf_common::warp_sum(t), 0);
+}
+
+// Block-wide max over 64 threads (2 warps); `sh` needs at least 2 floats.
+__device__ __forceinline__ float blockMax64(float v, float* sh) {
+    v = ink2kv8::warpMax(v);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    return fmaxf(sh[0], sh[1]);
+}
+
+// Quantize one 128-dim head (elements i and i+64 on 64 threads) to symmetric int8 + fp16 scale.
+// Layout matches ink2kv8: q[hk][ring][128] (int8) followed by scales[hk][ring] (fp16) -> ring * hk * 130 B.
+__device__ __forceinline__ void storeHeadI8_64(
+    uint16_t* __restrict__ cache, int hk, int ring, int j, int slot,
+    float v0, float v1, int i, float* sh) {
+    const float amax = blockMax64(fmaxf(fabsf(v0), fabsf(v1)), sh);
+    const __half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
+    const float sc = __half2float(sc_h);
+    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+    const int q0 = min(127, max(-127, __float2int_rn(v0 * inv)));
+    const int q1 = min(127, max(-127, __float2int_rn(v1 * inv)));
+    uint8_t* base = reinterpret_cast<uint8_t*>(cache);
+    const size_t row_idx = static_cast<size_t>(j) * ring + static_cast<size_t>(slot);
+    int8_t* dst = reinterpret_cast<int8_t*>(base + row_idx * kD);
+    dst[i] = static_cast<int8_t>(q0);
+    dst[i + 64] = static_cast<int8_t>(q1);
+    if (i == 0) {
+        uint16_t* scales = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(hk) * ring * kD);
+        scales[row_idx] = __half_as_ushort(sc_h);
+    }
 }
 
 }  // namespace ink2d
@@ -119,6 +152,34 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk(QkArgs a) {
     const uint16_t* v = a.x + row * a.ld + static_cast<long long>(a.hq + a.hk + j) * kD;
     a.vc[at + i] = v[i];
     a.vc[at + i + 64] = v[i + 64];
+}
+
+// Same as tf_ink2_dsp_qk, writing K/V to symmetric int8 + fp16 scale caches [hk][ring][128] + [hk][ring].
+extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk_i8(QkArgs a) {
+    using namespace ink2d;
+    __shared__ float sh[32];
+    const int row = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const bool isq = h < a.hq;
+    const uint16_t* x = a.x + row * a.ld + static_cast<long long>(h) * kD;
+    const float x0 = bf(x[i]), x1 = bf(x[i + 64]);
+    const float inv = 1.0f / sqrtf(blockSum(x0 * x0 + x1 * x1, sh) / kD + a.eps);
+    const uint16_t* w = isq ? a.qw : a.kw;
+    const float y0 = bfr(x0 * inv * bf(w[i])), y1 = bfr(x1 * inv * bf(w[i + 64]));
+    const int pos = a.pos0 + row;
+    const float f = static_cast<float>(pos) * (1.0f / powf(a.theta, static_cast<float>(2 * i) / kD));
+    const float co = cosf(f), si = sinf(f);
+    const uint16_t o0 = tobf(y0 * co - y1 * si), o1 = tobf(y1 * co + y0 * si);
+    if (isq) {
+        uint16_t* q = a.q + (static_cast<size_t>(row) * a.hq + h) * kD;
+        q[i] = o0;
+        q[i + 64] = o1;
+        return;
+    }
+    const int j = h - a.hq;
+    const int slot = pos % a.ring;
+    storeHeadI8_64(a.kc, a.hk, a.ring, j, slot, bf(o0), bf(o1), i, sh);
+    const uint16_t* v = a.x + row * a.ld + static_cast<long long>(a.hq + a.hk + j) * kD;
+    storeHeadI8_64(a.vc, a.hk, a.ring, j, slot, bf(v[i]), bf(v[i + 64]), i, sh);
 }
 
 struct AttnArgs {

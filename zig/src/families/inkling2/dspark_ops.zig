@@ -59,6 +59,7 @@ pub const Kernels = struct {
     mix: cuda.Function,
     addnorm: cuda.Function,
     qk: cuda.Function,
+    qk_i8: cuda.Function,
     attn: cuda.Function,
     merge: cuda.Function,
     silu: cuda.Function,
@@ -86,6 +87,7 @@ pub const Kernels = struct {
             .mix = try mod.function("tf_ink2_dsp_mix"),
             .addnorm = try mod.function("tf_ink2_dsp_addnorm"),
             .qk = try mod.function("tf_ink2_dsp_qk"),
+            .qk_i8 = try mod.function("tf_ink2_dsp_qk_i8"),
             .attn = try mod.function("tf_ink2_dsp_attn"),
             .merge = try mod.function("tf_ink2_dsp_merge"),
             .silu = try rows.function("tf_swiglu_rows_expf"),
@@ -101,7 +103,9 @@ pub const Kernels = struct {
             .mini_hidden = try mod.function("tf_ink2_mini_hidden"),
             .many = .{
                 .qk = try mod.function("tf_ink2_dsp_qk_many"),
+                .qk_i8 = try mod.function("tf_ink2_dsp_qk_many_i8"),
                 .attn = try mod.function("tf_ink2_dsp_attn_many"),
+                .attn_i8 = try mod.function("tf_ink2_dsp_attn_many_i8"),
                 .merge = try mod.function("tf_ink2_dsp_merge_many"),
                 .ctx = try mod.function("tf_ink2_dsp_ctx_many"),
                 .rnn = try mod.function("tf_ink2_dsp_rnn_many"),
@@ -163,6 +167,13 @@ pub fn qk(k: *const Kernels, s: cuda.Stream, q: QkArgs, rows: usize) !void {
     var a: cuda.Args = .{};
     a.add(q);
     try go(k.qk, s, .{ .x = @intCast(rows), .y = @intCast(q.hq + q.hk) }, 64, &a);
+}
+
+pub fn qkI8(k: *const Kernels, s: cuda.Stream, q: QkArgs, rows: usize) !void {
+    try checkQk(q);
+    var a: cuda.Args = .{};
+    a.add(q);
+    try go(k.qk_i8, s, .{ .x = @intCast(rows), .y = @intCast(q.hq + q.hk) }, 64, &a);
 }
 
 /// Chunks a block's keys [lo, hi] span.
@@ -284,7 +295,9 @@ pub fn pickRowsMap(k: *const Kernels, s: cuda.Stream, picks: u64, world: usize, 
 /// The batched pass's kernels (dspark_many.cuh): every stream of a pass in one launch.
 pub const Many = struct {
     qk: cuda.Function,
+    qk_i8: cuda.Function,
     attn: cuda.Function,
+    attn_i8: cuda.Function,
     merge: cuda.Function,
     ctx: cuda.Function,
     rnn: cuda.Function,
@@ -349,8 +362,26 @@ pub fn qkMany(k: *const Kernels, s: cuda.Stream, q: QkArgs, tab: Table, at: Rows
     try go(k.many.qk, s, .{ .x = @intCast(at.host.len), .y = @intCast(q.hq + q.hk) }, 64, &a);
 }
 
+pub fn qkManyI8(k: *const Kernels, s: cuda.Stream, q: QkArgs, tab: Table, at: Rows, layer: usize) !void {
+    try checkQkMany(q, tab.host, at.host, layer);
+    var a: cuda.Args = .{};
+    a.add(q);
+    a.add(tab.dev);
+    a.add(at.dev);
+    a.add(int(layer));
+    try go(k.many.qk_i8, s, .{ .x = @intCast(at.host.len), .y = @intCast(q.hq + q.hk) }, 64, &a);
+}
+
 /// Every stream's block attention (at most `maxc` chunks each), then its merge into `out` [n][T][hq][128].
 pub fn attendMany(k: *const Kernels, s: cuda.Stream, at: AttnArgs, tab: Table, layer: usize, maxc: usize, cap: usize, out: u64) !void {
+    return attendManyWith(k, s, at, tab, layer, maxc, cap, out, false);
+}
+
+pub fn attendManyI8(k: *const Kernels, s: cuda.Stream, at: AttnArgs, tab: Table, layer: usize, maxc: usize, cap: usize, out: u64) !void {
+    return attendManyWith(k, s, at, tab, layer, maxc, cap, out, true);
+}
+
+fn attendManyWith(k: *const Kernels, s: cuda.Stream, at: AttnArgs, tab: Table, layer: usize, maxc: usize, cap: usize, out: u64, kv_i8: bool) !void {
     try checkAttendMany(at, tab.host, layer, maxc, cap);
     const n = tab.host.len;
     var a: cuda.Args = .{};
@@ -358,7 +389,8 @@ pub fn attendMany(k: *const Kernels, s: cuda.Stream, at: AttnArgs, tab: Table, l
     a.add(tab.dev);
     a.add(int(layer));
     a.add(int(maxc));
-    try go(k.many.attn, s, .{ .x = @intCast(maxc), .y = @intCast(at.hk * at.T), .z = @intCast(n) }, 128, &a);
+    const fn_attn = if (kv_i8) k.many.attn_i8 else k.many.attn;
+    try go(fn_attn, s, .{ .x = @intCast(maxc), .y = @intCast(at.hk * at.T), .z = @intCast(n) }, 128, &a);
     var m: cuda.Args = .{};
     for ([_]u64{ at.po, at.pml, tab.dev }) |v| m.add(v);
     for ([_]i32{ int(layer), at.T, int(maxc), at.T * at.hq }) |v| m.add(v);

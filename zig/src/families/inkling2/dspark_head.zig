@@ -29,6 +29,11 @@ pub const Head = struct {
     glue: *const ops.Kernels,
     d: *const cuda.Driver,
     cap: usize,
+    kv_i8: bool = false,
+    po_buf: ?DeviceBuffer = null,
+    pml_buf: ?DeviceBuffer = null,
+    po_streams: usize = 0,
+    po_chunks: usize = 0,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     fused: u64 = 0,
     ctx_kv: u64 = 0,
@@ -71,11 +76,49 @@ pub const Head = struct {
         return b.ptr;
     }
 
+    /// Per-stream attention partial scratch bytes (po + pml) at full context.
+    pub fn partialsPerStreamBytes(g: dspark.Geometry, context: usize) usize {
+        const cap = std.math.add(usize, context, T) catch return 0;
+        const maxc = cap / dsp.chunk + 2;
+        return maxc * T * g.q_heads * (dsp.head_dim + 2) * 4;
+    }
+
+    fn ensurePartials(h: *Head, streams: usize, maxc: usize) !void {
+        const need_s = @max(@as(usize, 1), @min(max_streams, streams));
+        const need_c = @max(@as(usize, 1), maxc);
+        if (need_s <= h.po_streams and need_c <= h.po_chunks) return;
+        const s_n = @max(need_s, h.po_streams);
+        const c_n = @max(need_c, h.po_chunks);
+        const g = h.w.g;
+        var new_po = try DeviceBuffer.alloc(h.d, @max(s_n * c_n * T * g.q_heads * dsp.head_dim * 4, 256));
+        errdefer new_po.free();
+        const new_pml = try DeviceBuffer.alloc(h.d, @max(s_n * c_n * T * g.q_heads * 2 * 4, 256));
+        if (h.po_buf) |*b| b.free();
+        if (h.pml_buf) |*b| b.free();
+        h.po_buf = new_po;
+        h.pml_buf = new_pml;
+        h.po = new_po.ptr;
+        h.pml = new_pml.ptr;
+        h.po_streams = s_n;
+        h.po_chunks = c_n;
+        h.graphs.clear();
+    }
+
+    /// Size po/pml for the admitted stream count instead of statically reserving all 16 streams at load.
+    pub fn reservePartials(h: *Head, streams: usize) !void {
+        const maxc = h.cap / dsp.chunk + 2;
+        try h.ensurePartials(streams, maxc);
+    }
+
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const dspark.Weights, k: *const dsp.Kernels, glue: *const ops.Kernels, t: dspark.Target, context: usize) !Head {
+        return initWithOpts(gpa, d, w, k, glue, t, context, false);
+    }
+
+    pub fn initWithOpts(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const dspark.Weights, k: *const dsp.Kernels, glue: *const ops.Kernels, t: dspark.Target, context: usize, kv_i8: bool) !Head {
         const cap = std.math.add(usize, context, T) catch return error.DSparkHoldGeometry;
         const g = w.g;
         const fusions = g.layers + 1;
-        var h: Head = .{ .gpa = gpa, .w = w, .k = k, .glue = glue, .t = t, .d = d, .cap = cap };
+        var h: Head = .{ .gpa = gpa, .w = w, .k = k, .glue = glue, .t = t, .d = d, .cap = cap, .kv_i8 = kv_i8 };
         errdefer h.deinit(gpa);
         const batch = max_streams * T;
         const maxc = cap / dsp.chunk + 2;
@@ -96,8 +139,8 @@ pub const Head = struct {
         h.x = try h.alloc(batch * H * 2);
         h.qkv = try h.alloc(batch * (Q + 2 * KV) * 2);
         h.q = try h.alloc(batch * Q * 2);
-        h.po = try h.alloc(max_streams * maxc * T * g.q_heads * dsp.head_dim * 4);
-        h.pml = try h.alloc(max_streams * maxc * T * g.q_heads * 2 * 4);
+        // Start with 1 stream x 2 chunks for warm(); reservePartials() sizes to the admitted stream count.
+        try h.ensurePartials(1, @min(maxc, 2));
         h.att = try h.alloc(batch * Q * 2);
         h.y = try h.alloc(batch * H * 4);
         h.gu = try h.alloc(batch * 2 * I * 2);
@@ -145,6 +188,8 @@ pub const Head = struct {
     pub fn deinit(h: *Head, gpa: std.mem.Allocator) void {
         h.graphs.clear();
         if (h.fitq_kit) |*k| k.deinit();
+        if (h.po_buf) |*b| b.free();
+        if (h.pml_buf) |*b| b.free();
         for (h.buffers.items) |*b| b.free();
         h.buffers.deinit(gpa);
     }
@@ -170,6 +215,7 @@ pub const Head = struct {
         const H = g.hidden;
         const KV = g.kv;
         const fusions = g.layers + 1;
+        if (c.kv_int8 != h.kv_i8) return error.DSparkHoldGeometry;
         const span = try c.admit(start, n);
         var at: usize = 0;
         while (at < n) : (at += dspark.absorb_rows) {
@@ -181,7 +227,7 @@ pub const Head = struct {
             try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(c.newest.ptr, h.fused + (g.layers * count + count - 1) * H * 2, H * 2, s.handle), "cuMemcpyDtoDAsync");
             for (h.w.proj[0..g.layers], h.w.norms[0..g.layers], 0..) |p, norms, layer| {
                 try h.gemm(s, h.fused + layer * count * H * 2, count, p.ctx_kv, h.ctx_kv_tbl[layer], h.ctx_kv, .bf16);
-                try dsp.qk(h.k, s, .{
+                const qk_args: dsp.QkArgs = .{
                     .x = h.ctx_kv,
                     .qw = 0,
                     .kw = norms.k_ctx,
@@ -195,7 +241,12 @@ pub const Head = struct {
                     .pos0 = @intCast(start + at),
                     .eps = 1e-6,
                     .theta = g.rope_theta,
-                }, count);
+                };
+                if (h.kv_i8 and !g.local[layer]) {
+                    try dsp.qkI8(h.k, s, qk_args, count);
+                } else {
+                    try dsp.qk(h.k, s, qk_args, count);
+                }
             }
         }
         c.from, c.end = .{ span.from, span.end };
@@ -211,7 +262,7 @@ pub const Head = struct {
         var at: [max_streams * T][2]i32 = undefined;
         var walk: [max_streams * T]u32 = @splat(0);
         for (contexts, pending, 0..) |c, token, stream| {
-            if (c.end <= c.from or c.end + T > h.cap or c.end + T - c.from > c.global_ring or token >= h.t.w.c.text.vocab)
+            if (c.kv_int8 != h.kv_i8 or c.end <= c.from or c.end + T > h.cap or c.end + T - c.from > c.global_ring or token >= h.t.w.c.text.vocab)
                 return error.DSparkHoldGeometry;
             for (0..g.layers) |layer| if (c.rings[layer] != contexts[0].rings[layer]) return error.DSparkHoldGeometry;
             walk[stream * T] = token;
@@ -228,11 +279,14 @@ pub const Head = struct {
         }
         const cap_chunks = h.cap / dsp.chunk + 2;
         var layer_maxc: [dspark.max_layers]usize = @splat(1);
+        var max_layer_c: usize = 1;
         for (0..g.layers) |layer| {
             var mc: usize = 1;
             for (table[0..n]) |item| mc = @max(mc, dsp.chunks(@intCast(item.lo[layer]), @intCast(item.p + T - 1)));
             layer_maxc[layer] = chunkBucket(mc, cap_chunks);
+            max_layer_c = @max(max_layer_c, layer_maxc[layer]);
         }
+        try h.ensurePartials(n, max_layer_c);
         const Step = struct {
             h: *const Head, s: cuda.Stream, n: usize, max_depth: usize, vocab: usize,
             table: []const dsp.Stream, at: []const [2]i32, walk: []const u32,
@@ -263,7 +317,8 @@ pub const Head = struct {
                 const row_ids: dsp.Rows = .{ .dev = hh.at, .host = st.at };
                 for (hh.w.proj[0..gg.layers], hh.w.norms[0..gg.layers], 0..) |p, norms, layer| {
                     try hh.gemm(ss, hh.x, st.n * T, p.qkv, hh.qkv_tbl[layer], hh.qkv, .bf16);
-                    try dsp.qkMany(hh.k, ss, .{
+                    const use_i8 = hh.kv_i8 and !gg.local[layer];
+                    const qk_args: dsp.QkArgs = .{
                         .x = hh.qkv,
                         .qw = norms.q,
                         .kw = norms.k,
@@ -277,8 +332,13 @@ pub const Head = struct {
                         .pos0 = 0,
                         .eps = 1e-6,
                         .theta = gg.rope_theta,
-                    }, tab, row_ids, layer);
-                    try dsp.attendMany(hh.k, ss, .{
+                    };
+                    if (use_i8) {
+                        try dsp.qkManyI8(hh.k, ss, qk_args, tab, row_ids, layer);
+                    } else {
+                        try dsp.qkMany(hh.k, ss, qk_args, tab, row_ids, layer);
+                    }
+                    const attn_args: dsp.AttnArgs = .{
                         .q = hh.q,
                         .kc = 0,
                         .vc = 0,
@@ -292,7 +352,13 @@ pub const Head = struct {
                         .hi = 0,
                         .c0 = 0,
                         .scale = 1.0 / @sqrt(@as(f32, dsp.head_dim)),
-                    }, tab, layer, st.layer_maxc[layer], st.n * st.cap_chunks, hh.att);
+                    };
+                    const partials_cap = hh.po_streams * hh.po_chunks;
+                    if (use_i8) {
+                        try dsp.attendManyI8(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                    } else {
+                        try dsp.attendMany(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                    }
                     try hh.gemm(ss, hh.att, st.n * T, p.o, hh.o_tbl[layer], hh.y, .f32);
                     try dsp.addNorm(hh.k, ss, hh.resid, hh.y, 1, st.n * T * HH, norms.post, hh.x, st.n * T, HH, 1e-6);
                     try hh.gemm(ss, hh.x, st.n * T, p.gu, hh.gu_tbl[layer], hh.gu, .bf16);
@@ -337,6 +403,7 @@ pub const Head = struct {
             try h.graphs.begin(h.gpa, .draft);
             try h.graphs.word(n);
             try h.graphs.word(max_depth);
+            try h.graphs.word(@intFromBool(h.kv_i8));
             for (0..g.layers) |layer| {
                 try h.graphs.word(contexts[0].rings[layer]);
                 try h.graphs.word(layer_maxc[layer]);
