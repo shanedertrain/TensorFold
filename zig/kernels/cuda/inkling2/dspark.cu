@@ -466,3 +466,4 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_mini_hidden(
 }
 
 #include "inkling2/dspark_many.cuh"
+#include "inkling2/dspark_photon.cuh"

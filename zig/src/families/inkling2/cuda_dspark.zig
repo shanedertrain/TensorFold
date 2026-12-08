@@ -60,11 +60,20 @@ pub const Drafter = struct {
             !std.mem.eql(u8, std.mem.span(raw), "0")
         else
             target.kv_int8;
-        if (kv_i8) std.log.info("inkling2 DSpark CUDA: global KV INT8 enabled (context={d}, kv={d} MiB/stream, partials={d} MiB/stream)", .{
-            target.context,
-            g.streamBytesWithOpts(@intCast(target.context), true) / (1024 * 1024),
-            dspark.Head.partialsPerStreamBytes(g, target.context) / (1024 * 1024),
-        });
+        if (weights.photon) |pw| {
+            std.log.info("inkling2 DSpark CUDA: PHOTON C=8 enabled on layer {d} (context={d}, kv={d} MiB/stream, partials={d} MiB/stream)", .{
+                pw.layer,
+                target.context,
+                g.streamBytesPhoton(@intCast(target.context), pw.layer) / (1024 * 1024),
+                dspark.Head.partialsPerStreamBytesOpts(g, target.context, true) / (1024 * 1024),
+            });
+        } else if (kv_i8) {
+            std.log.info("inkling2 DSpark CUDA: global KV INT8 enabled (context={d}, kv={d} MiB/stream, partials={d} MiB/stream)", .{
+                target.context,
+                g.streamBytesWithOpts(@intCast(target.context), true) / (1024 * 1024),
+                dspark.Head.partialsPerStreamBytes(g, target.context) / (1024 * 1024),
+            });
+        }
         const head = try dspark.Head.initWithOpts(gpa, d, &weights, &kernels.draft.?, &kernels.glue, .{
             .w = target.w,
             .lane = &lane,
@@ -191,12 +200,19 @@ pub const Drafter = struct {
         }
         try out.target.reset(out.s);
         // Time one graphed draft block at defaultDepth on a scratch context
-        var ctx = try dspark.Context.initWithOpts(out.d, out.weights.g, @min(out.context, 1024), out.kv_i8);
+        var ctx = if (out.weights.photon) |pw|
+            try dspark.Context.initPhoton(out.d, out.weights.g, @min(out.context, 1024), pw.layer)
+        else
+            try dspark.Context.initWithOpts(out.d, out.weights.g, @min(out.context, 1024), out.kv_i8);
         defer ctx.deinit();
         for (0..out.weights.g.layers) |li| {
             try out.d.check(out.d.api.cuMemsetD8Async(ctx.k[li].ptr, 0, ctx.k[li].len, out.s.handle), "cuMemsetD8Async");
             try out.d.check(out.d.api.cuMemsetD8Async(ctx.v[li].ptr, 0, ctx.v[li].len, out.s.handle), "cuMemsetD8Async");
         }
+        if (ctx.k_loc) |b| try out.d.check(out.d.api.cuMemsetD8Async(b.ptr, 0, b.len, out.s.handle), "cuMemsetD8Async");
+        if (ctx.v_loc) |b| try out.d.check(out.d.api.cuMemsetD8Async(b.ptr, 0, b.len, out.s.handle), "cuMemsetD8Async");
+        if (ctx.photon_pend) |b| try out.d.check(out.d.api.cuMemsetD8Async(b.ptr, 0, b.len, out.s.handle), "cuMemsetD8Async");
+        if (ctx.photon_hist) |b| try out.d.check(out.d.api.cuMemsetD8Async(b.ptr, 0, b.len, out.s.handle), "cuMemsetD8Async");
         ctx.from = 0;
         ctx.end = 1;
         const d_k = out.defaultDepth();
@@ -218,10 +234,16 @@ pub const Drafter = struct {
             .step_ms = out.step_ms,
             .prior = &prior,
             .plain_guard = true,
-            .plain_streams = 4,
+            .plain_streams = if (std.c.getenv("TF_INKLING2_DSPARK_PLAIN_STREAMS")) |raw|
+                std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 4
+            else
+                4,
             .fixed_block = false,
             .batched = true,
-            .stream_bytes = out.weights.g.streamBytesWithOpts(out.context, out.kv_i8) + dspark.Head.partialsPerStreamBytes(out.weights.g, out.context),
+            .stream_bytes = if (out.weights.photon) |pw|
+                out.weights.g.streamBytesPhoton(out.context, pw.layer) + dspark.Head.partialsPerStreamBytesOpts(out.weights.g, out.context, true)
+            else
+                out.weights.g.streamBytesWithOpts(out.context, out.kv_i8) + dspark.Head.partialsPerStreamBytes(out.weights.g, out.context),
             .window_costs = out.costs[0..out.costs_n],
         };
     }
@@ -232,7 +254,10 @@ pub const Drafter = struct {
         if (out.entries.count() >= engine.max_slots) return error.Inkling2TooManyStreams;
         const entry = try out.gpa.create(Entry);
         errdefer out.gpa.destroy(entry);
-        entry.* = .{ .context = try dspark.Context.initWithOpts(out.d, out.weights.g, out.context, out.kv_i8) };
+        entry.* = .{ .context = if (out.weights.photon) |pw|
+            try dspark.Context.initPhoton(out.d, out.weights.g, out.context, pw.layer)
+        else
+            try dspark.Context.initWithOpts(out.d, out.weights.g, out.context, out.kv_i8) };
         errdefer entry.context.deinit();
         try out.entries.put(out.gpa, stream, entry);
     }

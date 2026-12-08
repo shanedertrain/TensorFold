@@ -33,6 +33,17 @@ pub fn globalRing(capacity: u32) u32 {
     return capacity + rows;
 }
 
+/// Target-Anchored PHOTON (C=8, W_loc=128, R=4) constants for DSpark global layer.
+pub const photon_c: u32 = 8;
+pub const photon_wloc: u32 = 128;
+pub const photon_local_ring: u32 = photon_wloc + photon_c + rows; // 144
+pub const photon_r: usize = 4;
+pub const photon_pool_rank: usize = 512;
+
+pub fn photonCoarseRing(capacity: u32) u32 {
+    return capacity / photon_c + 2;
+}
+
 pub const Geometry = struct {
     hidden: usize,
     layers: usize,
@@ -91,9 +102,38 @@ pub const Geometry = struct {
         return total;
     }
 
+    pub fn streamBytesPhoton(g: Geometry, capacity: u32, photon_layer: usize) usize {
+        var total: usize = g.hidden * 2; // newest
+        for (0..g.layers) |i| {
+            if (i == photon_layer) {
+                const cr: usize = photonCoarseRing(capacity);
+                total += 2 * cr * (g.kv + g.kv_heads * 2);
+                total += 2 * @as(usize, photon_local_ring) * g.kv * 2;
+                total += (@as(usize, photon_c) - 1) * g.hidden * 2;
+                total += (photon_r - 1) * g.hidden * 4;
+            } else {
+                total += 2 * g.layerBytes(i, capacity, false);
+            }
+        }
+        return total;
+    }
+
     pub fn streamBytes(g: Geometry, capacity: u32) usize {
         return g.streamBytesWithOpts(capacity, false);
     }
+};
+
+pub const PhotonWeights = struct {
+    layer: usize,
+    pool_gate: u64,
+    pool_bias: u64,
+    pool_norm: u64,
+    pool_down: Lane,
+    pool_up: Lane,
+    conv_w: u64,
+    ctx_kv_coarse: Lane,
+    k_norm_coarse: u64,
+    beta_coarse: u64,
 };
 
 pub const Linear = union(enum) { bf16: Lane, fitq: dfw.FitqLin };
@@ -119,6 +159,7 @@ pub const Weights = struct {
     draft_unembed: ?@import("dflash2_weights.zig").FitqLin = null,
     hot_vocab: u64 = 0,
     hot_vocab_len: usize = 0,
+    photon: ?PhotonWeights = null,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
 
     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
@@ -188,6 +229,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, g: Geomet
     w.is_fitq = false;
     w.code_name = "bf16";
     w.unembed = null;
+    w.draft_unembed = null;
+    w.hot_vocab = 0;
+    w.hot_vocab_len = 0;
+    w.photon = null;
     w.buffers = .empty;
     errdefer w.deinit(gpa);
     const l: Loader = .{ .gpa = gpa, .d = d, .ck = &ck, .w = &w };
@@ -288,6 +333,13 @@ pub const Context = struct {
     global_ring: u32 = 0,
     limit: u32,
     kv_int8: bool = false,
+    photon_layer: ?usize = null,
+    k_loc: ?DeviceBuffer = null,
+    v_loc: ?DeviceBuffer = null,
+    photon_pend: ?DeviceBuffer = null,
+    photon_hist: ?DeviceBuffer = null,
+    photon_pend_len: u32 = 0,
+    photon_chunks: u64 = 0,
     newest: DeviceBuffer,
     from: u64 = 0,
     end: u64 = 0,
@@ -324,8 +376,56 @@ pub const Context = struct {
         return c;
     }
 
+    pub fn initPhoton(d: *const cuda.Driver, g: Geometry, capacity: u32, photon_layer: usize) !Context {
+        if (capacity == 0 or capacity > std.math.maxInt(u32) - rows or photon_layer >= g.layers) return error.DSparkContextFull;
+        var c: Context = .{
+            .g = g,
+            .global_ring = globalRing(capacity),
+            .limit = capacity,
+            .kv_int8 = true,
+            .photon_layer = photon_layer,
+            .newest = undefined,
+        };
+        for (0..g.layers) |i| {
+            c.rings[i] = if (i == photon_layer) photonCoarseRing(capacity) else g.ringFor(i, capacity);
+        }
+        var made: usize = 0;
+        errdefer {
+            if (c.k_loc) |*b| b.free();
+            if (c.v_loc) |*b| b.free();
+            if (c.photon_pend) |*b| b.free();
+            if (c.photon_hist) |*b| b.free();
+            for (0..made) |i| {
+                c.k[i].free();
+                c.v[i].free();
+            }
+        }
+        for (0..g.layers) |i| {
+            const bytes: usize = if (i == photon_layer)
+                @as(usize, c.rings[i]) * (g.kv + g.kv_heads * 2)
+            else
+                g.layerBytes(i, capacity, false);
+            c.k[i] = try DeviceBuffer.alloc(d, bytes);
+            c.v[i] = DeviceBuffer.alloc(d, bytes) catch |e| {
+                c.k[i].free();
+                return e;
+            };
+            made += 1;
+        }
+        c.k_loc = try DeviceBuffer.alloc(d, @as(usize, photon_local_ring) * g.kv * 2);
+        c.v_loc = try DeviceBuffer.alloc(d, @as(usize, photon_local_ring) * g.kv * 2);
+        c.photon_pend = try DeviceBuffer.alloc(d, (@as(usize, photon_c) - 1) * g.hidden * 2);
+        c.photon_hist = try DeviceBuffer.alloc(d, (photon_r - 1) * g.hidden * 4);
+        c.newest = try DeviceBuffer.alloc(d, g.hidden * 2);
+        return c;
+    }
+
     pub fn deinit(c: *Context) void {
         c.newest.free();
+        if (c.k_loc) |*b| b.free();
+        if (c.v_loc) |*b| b.free();
+        if (c.photon_pend) |*b| b.free();
+        if (c.photon_hist) |*b| b.free();
         for (0..c.g.layers) |i| {
             c.k[i].free();
             c.v[i].free();

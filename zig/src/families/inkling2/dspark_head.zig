@@ -59,6 +59,13 @@ pub const Head = struct {
     table: u64 = 0,
     at: u64 = 0,
     part: u64 = 0,
+    ph_x_chunks: u64 = 0,
+    ph_m: u64 = 0,
+    ph_mn: u64 = 0,
+    ph_hid: u64 = 0,
+    ph_up: u64 = 0,
+    ph_y: u64 = 0,
+    ph_table: u64 = 0,
     fitq_kit: ?fd.Kit = null,
     qkv_tbl: [dspark.max_layers]usize = @splat(0),
     ctx_kv_tbl: [dspark.max_layers]usize = @splat(0),
@@ -76,10 +83,22 @@ pub const Head = struct {
         return b.ptr;
     }
 
+    pub fn maxChunksFor(context: usize, photon: bool) usize {
+        if (photon) {
+            const cr: usize = dspark.photonCoarseRing(@intCast(context));
+            return cr / dsp.chunk + 3;
+        }
+        const cap = std.math.add(usize, context, T) catch return 2;
+        return cap / dsp.chunk + 2;
+    }
+
     /// Per-stream attention partial scratch bytes (po + pml) at full context.
     pub fn partialsPerStreamBytes(g: dspark.Geometry, context: usize) usize {
-        const cap = std.math.add(usize, context, T) catch return 0;
-        const maxc = cap / dsp.chunk + 2;
+        return partialsPerStreamBytesOpts(g, context, false);
+    }
+
+    pub fn partialsPerStreamBytesOpts(g: dspark.Geometry, context: usize, photon: bool) usize {
+        const maxc = maxChunksFor(context, photon);
         return maxc * T * g.q_heads * (dsp.head_dim + 2) * 4;
     }
 
@@ -106,7 +125,7 @@ pub const Head = struct {
 
     /// Size po/pml for the admitted stream count instead of statically reserving all 16 streams at load.
     pub fn reservePartials(h: *Head, streams: usize) !void {
-        const maxc = h.cap / dsp.chunk + 2;
+        const maxc = maxChunksFor(h.cap -| T, h.w.photon != null);
         try h.ensurePartials(streams, maxc);
     }
 
@@ -129,6 +148,12 @@ pub const Head = struct {
                 .fitq => {},
             }
         };
+        const max_abs_chunks: usize = dspark.absorb_rows / dspark.photon_c + 1;
+        if (w.photon) |pw| {
+            partial = @max(partial, t.lane.partBytes(max_abs_chunks, pw.pool_down));
+            partial = @max(partial, t.lane.partBytes(max_abs_chunks, pw.pool_up));
+            partial = @max(partial, t.lane.partBytes(max_abs_chunks, pw.ctx_kv_coarse));
+        }
         const H = g.hidden;
         const Q = g.query;
         const KV = g.kv;
@@ -157,6 +182,15 @@ pub const Head = struct {
         h.table = try h.alloc(max_streams * @sizeOf(dsp.Stream));
         h.at = try h.alloc(batch * @sizeOf([2]i32));
         h.part = try h.alloc(partial);
+        if (w.photon != null) {
+            h.ph_x_chunks = try h.alloc(max_abs_chunks * dspark.photon_c * H * 2);
+            h.ph_m = try h.alloc(max_abs_chunks * H * 4);
+            h.ph_mn = try h.alloc(max_abs_chunks * H * 2);
+            h.ph_hid = try h.alloc(max_abs_chunks * dspark.photon_pool_rank * 2);
+            h.ph_up = try h.alloc(max_abs_chunks * H * 4);
+            h.ph_y = try h.alloc(max_abs_chunks * H * 2);
+            h.ph_table = try h.alloc(max_streams * @sizeOf(dsp.PhotonStream));
+        }
         if (w.is_fitq) {
             const fk = t.fitq_k orelse return error.DSparkKernelsMissing;
             var calls: std.ArrayList(fd.Call) = .empty;
@@ -215,8 +249,15 @@ pub const Head = struct {
         const H = g.hidden;
         const KV = g.kv;
         const fusions = g.layers + 1;
-        if (c.kv_int8 != h.kv_i8) return error.DSparkHoldGeometry;
+        const want_ph: ?usize = if (h.w.photon) |pw| pw.layer else null;
+        if (c.photon_layer != want_ph) return error.DSparkHoldGeometry;
+        if (want_ph == null and c.kv_int8 != h.kv_i8) return error.DSparkHoldGeometry;
         const span = try c.admit(start, n);
+        if (want_ph != null and (start == 0 or start > c.end)) {
+            c.photon_pend_len = 0;
+            c.photon_chunks = if (start == 0) 0 else (start + dspark.photon_c - 1) / dspark.photon_c;
+            try h.d.check(h.d.api.cuMemsetD8Async(c.photon_hist.?.ptr, 0, c.photon_hist.?.len, s.handle), "cuMemsetD8Async");
+        }
         var at: usize = 0;
         while (at < n) : (at += dspark.absorb_rows) {
             const count: usize = @min(dspark.absorb_rows, n - at);
@@ -226,7 +267,74 @@ pub const Head = struct {
             }
             try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(c.newest.ptr, h.fused + (g.layers * count + count - 1) * H * 2, H * 2, s.handle), "cuMemcpyDtoDAsync");
             for (h.w.proj[0..g.layers], h.w.norms[0..g.layers], 0..) |p, norms, layer| {
-                try h.gemm(s, h.fused + layer * count * H * 2, count, p.ctx_kv, h.ctx_kv_tbl[layer], h.ctx_kv, .bf16);
+                const fused_l = h.fused + layer * count * H * 2;
+                if (h.w.photon) |pw| {
+                    if (layer == pw.layer) {
+                        // 1) Exact BF16 local tail write (ring=144)
+                        try h.gemm(s, fused_l, count, p.ctx_kv, h.ctx_kv_tbl[layer], h.ctx_kv, .bf16);
+                        try dsp.qk(h.k, s, .{
+                            .x = h.ctx_kv,
+                            .qw = 0,
+                            .kw = norms.k_ctx,
+                            .q = 0,
+                            .kc = c.k_loc.?.ptr,
+                            .vc = c.v_loc.?.ptr,
+                            .ld = @intCast(2 * KV),
+                            .hq = 0,
+                            .hk = @intCast(g.kv_heads),
+                            .ring = @intCast(dspark.photon_local_ring),
+                            .pos0 = @intCast(start + at),
+                            .eps = 1e-6,
+                            .theta = g.rope_theta,
+                        }, count);
+                        // 2) Assemble aligned C=8 chunks and commit to coarse INT8 KV pool
+                        const row_b = H * 2;
+                        const pend: usize = c.photon_pend_len;
+                        const total = pend + count;
+                        const n_full = total / dspark.photon_c;
+                        const new_pend = total % dspark.photon_c;
+                        if (n_full > 0) {
+                            const take_from_fused = n_full * dspark.photon_c - pend;
+                            if (pend > 0) {
+                                try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(h.ph_x_chunks, c.photon_pend.?.ptr, pend * row_b, s.handle), "cuMemcpyDtoDAsync");
+                            }
+                            if (take_from_fused > 0) {
+                                try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(h.ph_x_chunks + pend * row_b, fused_l, take_from_fused * row_b, s.handle), "cuMemcpyDtoDAsync");
+                            }
+                            try dsp.photonPool(h.k, s, h.ph_x_chunks, pw.pool_gate, pw.pool_bias, pw.pool_norm, h.ph_m, h.ph_mn, n_full, H, 1e-6);
+                            try h.t.lane.matmulOut(s, h.ph_mn, H, n_full, pw.pool_down, h.ph_hid, .bf16, h.part);
+                            try dsp.siluBf16(h.k, s, h.ph_hid, n_full * dspark.photon_pool_rank);
+                            try h.t.lane.matmulOut(s, h.ph_hid, dspark.photon_pool_rank, n_full, pw.pool_up, h.ph_up, .f32, h.part);
+                            try dsp.photonConv(h.k, s, h.ph_m, h.ph_up, pw.conv_w, c.photon_hist.?.ptr, h.ph_y, n_full, H);
+                            try h.t.lane.matmulOut(s, h.ph_y, H, n_full, pw.ctx_kv_coarse, h.ctx_kv, .bf16, h.part);
+                            try dsp.qkCoarseI8(h.k, s, .{
+                                .x = h.ctx_kv,
+                                .qw = 0,
+                                .kw = pw.k_norm_coarse,
+                                .q = 0,
+                                .kc = c.k[layer].ptr,
+                                .vc = c.v[layer].ptr,
+                                .ld = @intCast(2 * KV),
+                                .hq = 0,
+                                .hk = @intCast(g.kv_heads),
+                                .ring = @intCast(c.rings[layer]),
+                                .pos0 = @intCast(c.photon_chunks),
+                                .eps = 1e-6,
+                                .theta = g.rope_theta,
+                            }, n_full);
+                            c.photon_chunks += n_full;
+                            if (new_pend > 0) {
+                                try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(c.photon_pend.?.ptr, fused_l + take_from_fused * row_b, new_pend * row_b, s.handle), "cuMemcpyDtoDAsync");
+                            }
+                            c.photon_pend_len = @intCast(new_pend);
+                        } else if (count > 0) {
+                            try h.d.check(h.d.api.cuMemcpyDtoDAsync_v2(c.photon_pend.?.ptr + pend * row_b, fused_l, count * row_b, s.handle), "cuMemcpyDtoDAsync");
+                            c.photon_pend_len = @intCast(total);
+                        }
+                        continue;
+                    }
+                }
+                try h.gemm(s, fused_l, count, p.ctx_kv, h.ctx_kv_tbl[layer], h.ctx_kv, .bf16);
                 const qk_args: dsp.QkArgs = .{
                     .x = h.ctx_kv,
                     .qw = 0,
@@ -258,41 +366,79 @@ pub const Head = struct {
         if (n == 0 or n > max_streams or pending.len != n or out.len != n * T or max_depth == 0 or max_depth > dspark.depth)
             return error.DSparkHoldGeometry;
         const vocab = h.t.w.c.text.unpadded_vocab;
+        const want_ph: ?usize = if (h.w.photon) |pw| pw.layer else null;
         var table: [max_streams]dsp.Stream = undefined;
+        var ptable: [max_streams]dsp.PhotonStream = @splat(.{});
         var at: [max_streams * T][2]i32 = undefined;
         var walk: [max_streams * T]u32 = @splat(0);
         for (contexts, pending, 0..) |c, token, stream| {
-            if (c.kv_int8 != h.kv_i8 or c.end <= c.from or c.end + T > h.cap or c.end + T - c.from > c.global_ring or token >= h.t.w.c.text.vocab)
+            if (c.photon_layer != want_ph or (want_ph == null and c.kv_int8 != h.kv_i8) or c.end <= c.from or c.end + T > h.cap or c.end + T - c.from > c.global_ring or token >= h.t.w.c.text.vocab)
                 return error.DSparkHoldGeometry;
             for (0..g.layers) |layer| if (c.rings[layer] != contexts[0].rings[layer]) return error.DSparkHoldGeometry;
             walk[stream * T] = token;
             const p: i32 = @intCast(c.end);
             table[stream] = .{ .frnn = c.newest.ptr, .p = p };
             for (0..g.layers) |layer| {
-                const ring = c.rings[layer];
-                table[stream].kc[layer] = c.k[layer].ptr;
-                table[stream].vc[layer] = c.v[layer].ptr;
-                const window: u64 = if (g.local[layer]) g.window else ring;
-                table[stream].lo[layer] = @intCast(@max(c.from, c.end + T -| window));
+                if (want_ph != null and layer == want_ph.?) {
+                    // Transient draft keys write to the exact BF16 local tail ring (144).
+                    table[stream].kc[layer] = c.k_loc.?.ptr;
+                    table[stream].vc[layer] = c.v_loc.?.ptr;
+                    const split: u64 = if (c.end > dspark.photon_wloc)
+                        @max(c.from, (c.end - dspark.photon_wloc) & ~@as(u64, dspark.photon_c - 1))
+                    else
+                        c.from;
+                    const c_lo: u64 = (c.from + dspark.photon_c - 1) / dspark.photon_c;
+                    const c_hi: u64 = @min(c.photon_chunks, split / dspark.photon_c);
+                    table[stream].lo[layer] = @intCast(split);
+                    ptable[stream] = .{
+                        .kc_coarse = c.k[layer].ptr,
+                        .vc_coarse = c.v[layer].ptr,
+                        .kc_loc = c.k_loc.?.ptr,
+                        .vc_loc = c.v_loc.?.ptr,
+                        .c_lo = @intCast(c_lo),
+                        .c_hi = @intCast(c_hi),
+                        .l_lo = @intCast(split),
+                        .p = p,
+                    };
+                } else {
+                    const ring = c.rings[layer];
+                    table[stream].kc[layer] = c.k[layer].ptr;
+                    table[stream].vc[layer] = c.v[layer].ptr;
+                    const window: u64 = if (g.local[layer]) g.window else ring;
+                    table[stream].lo[layer] = @intCast(@max(c.from, c.end + T -| window));
+                }
             }
             for (0..T) |row| at[stream * T + row] = .{ @intCast(stream), p + @as(i32, @intCast(row)) };
         }
-        const cap_chunks = h.cap / dsp.chunk + 2;
+        const cap_chunks = maxChunksFor(h.cap -| T, want_ph != null);
         var layer_maxc: [dspark.max_layers]usize = @splat(1);
         var max_layer_c: usize = 1;
+        var photon_max_cc: usize = 0;
         for (0..g.layers) |layer| {
-            var mc: usize = 1;
-            for (table[0..n]) |item| mc = @max(mc, dsp.chunks(@intCast(item.lo[layer]), @intCast(item.p + T - 1)));
-            layer_maxc[layer] = chunkBucket(mc, cap_chunks);
+            if (want_ph != null and layer == want_ph.?) {
+                var mc: usize = 0;
+                for (ptable[0..n]) |item| {
+                    if (item.c_hi > item.c_lo) {
+                        mc = @max(mc, dsp.chunks(@intCast(item.c_lo), @intCast(item.c_hi - 1)));
+                    }
+                }
+                photon_max_cc = if (mc == 0) 0 else chunkBucket(mc, cap_chunks -| 1);
+                layer_maxc[layer] = photon_max_cc + 1;
+            } else {
+                var mc: usize = 1;
+                for (table[0..n]) |item| mc = @max(mc, dsp.chunks(@intCast(item.lo[layer]), @intCast(item.p + T - 1)));
+                layer_maxc[layer] = chunkBucket(mc, cap_chunks);
+            }
             max_layer_c = @max(max_layer_c, layer_maxc[layer]);
         }
         try h.ensurePartials(n, max_layer_c);
         const Step = struct {
             h: *const Head, s: cuda.Stream, n: usize, max_depth: usize, vocab: usize,
-            table: []const dsp.Stream, at: []const [2]i32, walk: []const u32,
-            rings: [dspark.max_layers]u32, layer_maxc: [dspark.max_layers]usize, cap_chunks: usize,
+            table: []const dsp.Stream, ptable: []const dsp.PhotonStream, at: []const [2]i32, walk: []const u32,
+            rings: [dspark.max_layers]u32, layer_maxc: [dspark.max_layers]usize, photon_max_cc: usize, cap_chunks: usize,
             pub fn prepare(st: @This()) !void {
                 try cuda.copy_source.enqueue(st.h.d, st.h.table, std.mem.sliceAsBytes(st.table), st.s);
+                if (st.h.w.photon != null) try cuda.copy_source.enqueue(st.h.d, st.h.ph_table, std.mem.sliceAsBytes(st.ptable), st.s);
                 try cuda.copy_source.enqueue(st.h.d, st.h.at, std.mem.sliceAsBytes(st.at), st.s);
                 try cuda.copy_source.enqueue(st.h.d, st.h.walk, std.mem.sliceAsBytes(st.walk), st.s);
             }
@@ -317,47 +463,81 @@ pub const Head = struct {
                 const row_ids: dsp.Rows = .{ .dev = hh.at, .host = st.at };
                 for (hh.w.proj[0..gg.layers], hh.w.norms[0..gg.layers], 0..) |p, norms, layer| {
                     try hh.gemm(ss, hh.x, st.n * T, p.qkv, hh.qkv_tbl[layer], hh.qkv, .bf16);
-                    const use_i8 = hh.kv_i8 and !gg.local[layer];
-                    const qk_args: dsp.QkArgs = .{
-                        .x = hh.qkv,
-                        .qw = norms.q,
-                        .kw = norms.k,
-                        .q = hh.q,
-                        .kc = 0,
-                        .vc = 0,
-                        .ld = @intCast(QQ + 2 * KVV),
-                        .hq = @intCast(gg.q_heads),
-                        .hk = @intCast(gg.kv_heads),
-                        .ring = @intCast(st.rings[layer]),
-                        .pos0 = 0,
-                        .eps = 1e-6,
-                        .theta = gg.rope_theta,
-                    };
-                    if (use_i8) {
-                        try dsp.qkManyI8(hh.k, ss, qk_args, tab, row_ids, layer);
-                    } else {
-                        try dsp.qkMany(hh.k, ss, qk_args, tab, row_ids, layer);
-                    }
-                    const attn_args: dsp.AttnArgs = .{
-                        .q = hh.q,
-                        .kc = 0,
-                        .vc = 0,
-                        .po = hh.po,
-                        .pml = hh.pml,
-                        .T = T,
-                        .hq = @intCast(gg.q_heads),
-                        .hk = @intCast(gg.kv_heads),
-                        .ring = @intCast(st.rings[layer]),
-                        .lo = 0,
-                        .hi = 0,
-                        .c0 = 0,
-                        .scale = 1.0 / @sqrt(@as(f32, dsp.head_dim)),
-                    };
                     const partials_cap = hh.po_streams * hh.po_chunks;
-                    if (use_i8) {
-                        try dsp.attendManyI8(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                    if (hh.w.photon != null and layer == hh.w.photon.?.layer) {
+                        const pw = hh.w.photon.?;
+                        try dsp.qkMany(hh.k, ss, .{
+                            .x = hh.qkv,
+                            .qw = norms.q,
+                            .kw = norms.k,
+                            .q = hh.q,
+                            .kc = 0,
+                            .vc = 0,
+                            .ld = @intCast(QQ + 2 * KVV),
+                            .hq = @intCast(gg.q_heads),
+                            .hk = @intCast(gg.kv_heads),
+                            .ring = @intCast(dspark.photon_local_ring),
+                            .pos0 = 0,
+                            .eps = 1e-6,
+                            .theta = gg.rope_theta,
+                        }, tab, row_ids, layer);
+                        try dsp.attendManyPhoton(hh.k, ss, .{
+                            .q = hh.q,
+                            .kc = 0,
+                            .vc = 0,
+                            .po = hh.po,
+                            .pml = hh.pml,
+                            .T = T,
+                            .hq = @intCast(gg.q_heads),
+                            .hk = @intCast(gg.kv_heads),
+                            .ring = @intCast(st.rings[layer]),
+                            .lo = 0,
+                            .hi = 0,
+                            .c0 = 0,
+                            .scale = 1.0 / @sqrt(@as(f32, dsp.head_dim)),
+                        }, .{ .dev = hh.ph_table, .host = st.ptable }, pw.beta_coarse, dspark.photon_local_ring, st.photon_max_cc, st.layer_maxc[layer], partials_cap, hh.att);
                     } else {
-                        try dsp.attendMany(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                        const use_i8 = hh.kv_i8 and !gg.local[layer];
+                        const qk_args: dsp.QkArgs = .{
+                            .x = hh.qkv,
+                            .qw = norms.q,
+                            .kw = norms.k,
+                            .q = hh.q,
+                            .kc = 0,
+                            .vc = 0,
+                            .ld = @intCast(QQ + 2 * KVV),
+                            .hq = @intCast(gg.q_heads),
+                            .hk = @intCast(gg.kv_heads),
+                            .ring = @intCast(st.rings[layer]),
+                            .pos0 = 0,
+                            .eps = 1e-6,
+                            .theta = gg.rope_theta,
+                        };
+                        if (use_i8) {
+                            try dsp.qkManyI8(hh.k, ss, qk_args, tab, row_ids, layer);
+                        } else {
+                            try dsp.qkMany(hh.k, ss, qk_args, tab, row_ids, layer);
+                        }
+                        const attn_args: dsp.AttnArgs = .{
+                            .q = hh.q,
+                            .kc = 0,
+                            .vc = 0,
+                            .po = hh.po,
+                            .pml = hh.pml,
+                            .T = T,
+                            .hq = @intCast(gg.q_heads),
+                            .hk = @intCast(gg.kv_heads),
+                            .ring = @intCast(st.rings[layer]),
+                            .lo = 0,
+                            .hi = 0,
+                            .c0 = 0,
+                            .scale = 1.0 / @sqrt(@as(f32, dsp.head_dim)),
+                        };
+                        if (use_i8) {
+                            try dsp.attendManyI8(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                        } else {
+                            try dsp.attendMany(hh.k, ss, attn_args, tab, layer, st.layer_maxc[layer], partials_cap, hh.att);
+                        }
                     }
                     try hh.gemm(ss, hh.att, st.n * T, p.o, hh.o_tbl[layer], hh.y, .f32);
                     try dsp.addNorm(hh.k, ss, hh.resid, hh.y, 1, st.n * T * HH, norms.post, hh.x, st.n * T, HH, 1e-6);
@@ -395,8 +575,8 @@ pub const Head = struct {
         };
         const step_obj: Step = .{
             .h = h, .s = s, .n = n, .max_depth = max_depth, .vocab = vocab,
-            .table = table[0..n], .at = at[0 .. n * T], .walk = walk[0 .. n * T],
-            .rings = contexts[0].rings, .layer_maxc = layer_maxc, .cap_chunks = cap_chunks,
+            .table = table[0..n], .ptable = ptable[0..n], .at = at[0 .. n * T], .walk = walk[0 .. n * T],
+            .rings = contexts[0].rings, .layer_maxc = layer_maxc, .photon_max_cc = photon_max_cc, .cap_chunks = cap_chunks,
         };
         var ran = false;
         if (@import("loop_engine.zig").decodeGraphOn()) {
@@ -404,6 +584,7 @@ pub const Head = struct {
             try h.graphs.word(n);
             try h.graphs.word(max_depth);
             try h.graphs.word(@intFromBool(h.kv_i8));
+            try h.graphs.word(photon_max_cc);
             for (0..g.layers) |layer| {
                 try h.graphs.word(contexts[0].rings[layer]);
                 try h.graphs.word(layer_maxc[layer]);

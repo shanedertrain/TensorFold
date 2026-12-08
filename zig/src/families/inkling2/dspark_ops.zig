@@ -71,6 +71,7 @@ pub const Kernels = struct {
     pick_rows: cuda.Function,
     pick_rows_map: cuda.Function,
     many: Many,
+    photon: Photon,
     mini_tap: cuda.Function,
     tap_n: cuda.Function,
     mini_hidden: cuda.Function,
@@ -114,6 +115,15 @@ pub const Kernels = struct {
                 .pick = try mod.function("tf_ink2_dsp_pick_many"),
                 .pick_bf16_part = try mod.function("tf_ink2_dsp_pick_bf16_part"),
                 .pick_part_merge = try mod.function("tf_ink2_dsp_pick_part_merge"),
+            },
+            .photon = .{
+                .pool = try mod.function("tf_ink2_dsp_photon_pool"),
+                .silu = try mod.function("tf_ink2_dsp_silu_bf16"),
+                .conv = try mod.function("tf_ink2_dsp_photon_conv"),
+                .qk_coarse_i8 = try mod.function("tf_ink2_dsp_qk_coarse_i8"),
+                .attn_coarse = try mod.function("tf_ink2_dsp_attn_many_photon_coarse"),
+                .attn_local = try mod.function("tf_ink2_dsp_attn_many_photon_local"),
+                .merge = try mod.function("tf_ink2_dsp_merge_many_photon"),
             },
         };
     }
@@ -324,6 +334,30 @@ pub const Stream = extern struct {
 /// A stream table on the device and the host copy it was uploaded from, which the launchers check.
 pub const Table = struct { dev: u64, host: []const Stream };
 
+pub const Photon = struct {
+    pool: cuda.Function,
+    silu: cuda.Function,
+    conv: cuda.Function,
+    qk_coarse_i8: cuda.Function,
+    attn_coarse: cuda.Function,
+    attn_local: cuda.Function,
+    merge: cuda.Function,
+};
+
+/// dspark_photon.cuh DspPhotonStream, field for field.
+pub const PhotonStream = extern struct {
+    kc_coarse: u64 = 0,
+    vc_coarse: u64 = 0,
+    kc_loc: u64 = 0,
+    vc_loc: u64 = 0,
+    c_lo: i32 = 0,
+    c_hi: i32 = 0,
+    l_lo: i32 = 0,
+    p: i32 = 0,
+};
+
+pub const PhotonTable = struct { dev: u64, host: []const PhotonStream };
+
 /// The rows of a batched q/k launch: (stream, position) pairs on the device and on the host.
 pub const Rows = struct { dev: u64, host: []const [2]i32 };
 
@@ -486,6 +520,60 @@ pub fn miniTap(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, rows: usiz
 }
 
 /// Mini's hidden projection before the target unembedding; #4858's vocabulary fold is not its checkpoint arithmetic.
+pub fn photonPool(k: *const Kernels, s: cuda.Stream, x_chunks: u64, pool_gate: u64, pool_bias: u64, pool_norm: u64, m_out: u64, mn_out: u64, n_chunks: usize, hidden: usize, eps: f32) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ x_chunks, pool_gate, pool_bias, pool_norm, m_out, mn_out }) |v| a.add(v);
+    a.add(int(hidden));
+    a.add(eps);
+    try go(k.photon.pool, s, .{ .x = @intCast(n_chunks) }, 256, &a);
+}
+
+pub fn siluBf16(k: *const Kernels, s: cuda.Stream, x: u64, n_elems: usize) !void {
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(int(n_elems));
+    try go(k.photon.silu, s, .{ .x = @intCast((n_elems + 255) / 256) }, 256, &a);
+}
+
+pub fn photonConv(k: *const Kernels, s: cuda.Stream, m_out: u64, up_f32: u64, conv_w: u64, hist: u64, y_out: u64, n_chunks: usize, hidden: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ m_out, up_f32, conv_w, hist, y_out }) |v| a.add(v);
+    a.add(int(n_chunks));
+    a.add(int(hidden));
+    try go(k.photon.conv, s, .{ .x = @intCast((hidden + 255) / 256) }, 256, &a);
+}
+
+pub fn qkCoarseI8(k: *const Kernels, s: cuda.Stream, q: QkArgs, n_chunks: usize) !void {
+    try checkQk(q);
+    var a: cuda.Args = .{};
+    a.add(q);
+    try go(k.photon.qk_coarse_i8, s, .{ .x = @intCast(n_chunks), .y = @intCast(q.hk) }, 64, &a);
+}
+
+pub fn attendManyPhoton(k: *const Kernels, s: cuda.Stream, at: AttnArgs, ptab: PhotonTable, beta_coarse: u64, loc_ring: usize, max_cc: usize, maxc: usize, cap: usize, out: u64) !void {
+    const n = ptab.host.len;
+    if (n == 0 or maxc == 0 or maxc < max_cc + 1 or n * maxc > cap) return error.Inkling2DraftShape;
+    if (max_cc > 0) {
+        var a: cuda.Args = .{};
+        a.add(at);
+        a.add(ptab.dev);
+        a.add(beta_coarse);
+        a.add(int(maxc));
+        try go(k.photon.attn_coarse, s, .{ .x = @intCast(max_cc), .y = @intCast(at.hk * at.T), .z = @intCast(n) }, 128, &a);
+    }
+    var l: cuda.Args = .{};
+    l.add(at);
+    l.add(ptab.dev);
+    l.add(int(loc_ring));
+    l.add(int(maxc));
+    try go(k.photon.attn_local, s, .{ .x = 1, .y = @intCast(at.hk * at.T), .z = @intCast(n) }, 128, &l);
+    var m: cuda.Args = .{};
+    for ([_]u64{ at.po, at.pml, ptab.dev }) |v| m.add(v);
+    for ([_]i32{ int(maxc), at.T * at.hq }) |v| m.add(v);
+    m.add(out);
+    try go(k.photon.merge, s, .{ .x = @intCast(at.T * at.hq), .y = @intCast(n) }, 128, &m);
+}
+
 pub fn miniHidden(k: *const Kernels, s: cuda.Stream, y: u64, stride: usize, latent: u64, w: u64, bias: u64, out: u64, n: usize, width: usize, r: usize) !void {
     var a: cuda.Args = .{};
     a.add(y);

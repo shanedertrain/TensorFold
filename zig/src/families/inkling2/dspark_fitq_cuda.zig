@@ -76,6 +76,42 @@ const Uploader = struct {
         return u.uploadBytes(try u.tensorBytes(name, dims));
     }
 
+    fn tensorBytesF32(u: *Uploader, name: []const u8, dims: []const usize) ![]const u8 {
+        const r = try u.f.index.lookup(name, null) orelse {
+            std.log.err("inkling2 dspark fitq: missing f32 tensor {s}", .{name});
+            return error.DrafterTensorMissing;
+        };
+        const t = r.tensor() orelse return error.DSparkTensorShape;
+        if (t.dtype != .f32 or r.rank != dims.len) return error.DSparkTensorShape;
+        for (dims, 0..) |n, i| if (r.shape[i] != n) return error.DSparkTensorShape;
+        return t.bytes;
+    }
+
+    fn packBf16Mat(u: *Uploader, name: []const u8, n: usize, k: usize) !cuda.qmmf.Weight {
+        const bytes = try u.tensorBytes(name, &.{ n, k });
+        const src = try u.gpa.alloc(u16, n * k);
+        defer u.gpa.free(src);
+        @memcpy(std.mem.sliceAsBytes(src), bytes);
+        const dest = try u.gpa.alloc(u16, cuda.modelopt.padded(n) * k);
+        defer u.gpa.free(dest);
+        cuda.qmmf.packBf16(dest, src, n, k);
+        return cuda.modelopt.bf16Weight(try u.uploadBytes(std.mem.sliceAsBytes(dest)), n, k);
+    }
+
+    fn packBf16Joined2(u: *Uploader, name_a: []const u8, na: usize, name_b: []const u8, nb: usize, k: usize) !cuda.qmmf.Weight {
+        const ba = try u.tensorBytes(name_a, &.{ na, k });
+        const bb = try u.tensorBytes(name_b, &.{ nb, k });
+        const n = na + nb;
+        const src = try u.gpa.alloc(u16, n * k);
+        defer u.gpa.free(src);
+        @memcpy(std.mem.sliceAsBytes(src[0 .. na * k]), ba);
+        @memcpy(std.mem.sliceAsBytes(src[na * k ..][0 .. nb * k]), bb);
+        const dest = try u.gpa.alloc(u16, cuda.modelopt.padded(n) * k);
+        defer u.gpa.free(dest);
+        cuda.qmmf.packBf16(dest, src, n, k);
+        return cuda.modelopt.bf16Weight(try u.uploadBytes(std.mem.sliceAsBytes(dest)), n, k);
+    }
+
     fn uploadSign(u: *Uploader, name: []const u8, k: usize, rot_in: usize) !u64 {
         if (u.signs.get(name)) |ptr| return ptr;
         const sr = try u.f.index.lookup(name, null) orelse return error.DrafterTensorMissing;
@@ -179,6 +215,7 @@ pub fn loadFitq(
     w.code_name = "plain8";
     w.unembed = null;
     w.draft_unembed = null;
+    w.photon = null;
     w.hot_vocab = 0;
     w.hot_vocab_len = 0;
     w.buffers = .empty;
@@ -282,6 +319,40 @@ pub fn loadFitq(
                 if (ht.dtype != .u32 or hr.rank != 1 or hr.shape[0] != ur.shape[0]) return error.DSparkTensorShape;
                 w.hot_vocab = try u.uploadBytes(ht.bytes);
                 w.hot_vocab_len = hr.shape[0];
+            }
+        }
+    }
+    const photon_env_off = if (std.c.getenv("TF_INKLING2_DSPARK_PHOTON")) |raw| std.mem.eql(u8, std.mem.span(raw), "0") else false;
+    if (!photon_env_off) {
+        for (0..g.layers) |li| {
+            if (g.local[li]) continue;
+            var pb: [96]u8 = undefined;
+            const probe = try std.fmt.bufPrint(&pb, "layers.{d}.photon.pool_gate", .{li});
+            if (try f.index.lookup(probe, null) != null) {
+                var nb1: [96]u8 = undefined;
+                var nb2: [96]u8 = undefined;
+                const pnm = struct {
+                    fn f_(buf: []u8, layer: usize, suf: []const u8) ![]const u8 {
+                        return std.fmt.bufPrint(buf, "layers.{d}.photon.{s}", .{ layer, suf });
+                    }
+                }.f_;
+                w.photon = .{
+                    .layer = li,
+                    .pool_gate = try u.raw(try pnm(&nb1, li, "pool_gate"), &.{ dspark.photon_c, g.hidden }),
+                    .pool_bias = try u.uploadBytes(try u.tensorBytesF32(try pnm(&nb1, li, "pool_bias"), &.{dspark.photon_c})),
+                    .pool_norm = try u.raw(try pnm(&nb1, li, "pool_norm"), &.{g.hidden}),
+                    .pool_down = try u.packBf16Mat(try pnm(&nb1, li, "pool_down"), dspark.photon_pool_rank, g.hidden),
+                    .pool_up = try u.packBf16Mat(try pnm(&nb1, li, "pool_up"), g.hidden, dspark.photon_pool_rank),
+                    .conv_w = try u.raw(try pnm(&nb1, li, "conv_w"), &.{ dspark.photon_r, g.hidden }),
+                    .ctx_kv_coarse = try u.packBf16Joined2(
+                        try pnm(&nb1, li, "k_proj_coarse"), g.kv,
+                        try pnm(&nb2, li, "v_proj_coarse"), g.kv,
+                        g.hidden,
+                    ),
+                    .k_norm_coarse = try u.raw(try pnm(&nb1, li, "k_norm_coarse"), &.{128}),
+                    .beta_coarse = try u.uploadBytes(try u.tensorBytesF32(try pnm(&nb1, li, "beta_coarse"), &.{g.q_heads})),
+                };
+                break;
             }
         }
     }
