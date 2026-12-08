@@ -82,6 +82,63 @@ With the server above still running, `tensorfold chat --url http://127.0.0.1:808
 `echo "Say hello." | tensorfold chat --url http://127.0.0.1:8080` prints one reply for a script.
 See [the chat command](docs/chat.md) for its flags and the serve flags it passes on.
 
+## Inkling-2-Small TP=4 + DSpark INT8 Global KV & Target-Anchored PHOTON (`C = 8`)
+
+This branch (`inkling2-small-tp`) extends TensorFold and [Morrowmake's FITQ](https://github.com/Morrowmake/fitq) CUDA stack for multi-GPU **Inkling-2-Small** (`thinkingmachines/Inkling-2-Small`) TP=4/EP=4 serving on NVIDIA Ampere (`sm_80`) GPUs with direct PCIe P2P mailbox AllReduce, Tensor-Core `m16n8k16` DSpark block-speculative attention, hot-vocab FITQ DSpark (`hv101k`), and two drafter KV compression modes that keep target output **100% lossless** via exact speculative verification:
+
+1. **Symmetric INT8 Global KV + Reserve-Sized Attention Partials (zero retraining):**
+   - Inkling-2-Small's 5-layer DSpark drafter has `local_layer_ids = [0, 1, 3, 4]` (SWA-1024) and **one global layer (Layer 2)**. Because the drafter runs unsharded on Rank 0, stock BF16 Layer-2 KV consumes `512 MiB/stream` at 131K (`1,024 MiB/stream` at 262K).
+   - When the target uses `--kv-cache int8` (or `TF_INKLING2_DSPARK_KV_INT8=1`; `=0` reverts to BF16), DSpark stores Layer-2 K/V in head-major per-head symmetric **INT8 + FP16 scale** (`130 B/head`, `tf_ink2_dsp_qk_i8`, `tf_ink2_dsp_qk_many_i8`, `tf_ink2_dsp_attn_many_i8`, `0` register spills on `sm_80`), cutting DSpark KV from `528 MiB -> 276 MiB/stream` at 131K.
+   - `dspark.Head` allocates `po`/`pml` attention partials in `reserve(streams)` rather than statically reserving 16 streams at load (`416 MiB` at 131K, `825 MiB` at 262K), expanding 131K concurrency on 4× 80 GiB cards from **`4 -> 6` streams** with zero retraining.
+2. **Target-Anchored PHOTON (`C = 8`) on DSpark Layer 2 (opt-in via PHOTON `drafter.fitq`):**
+   - Auto-detected when a FITQ drafter includes `layers.2.photon.*` records (such as [`cambash23/Inkling-2-Small-DSpark-PHOTON-C8-FITQ-4.00bpw-hv101k`](https://huggingface.co/cambash23/Inkling-2-Small-DSpark-PHOTON-C8-FITQ-4.00bpw-hv101k); disable via `TF_INKLING2_DSPARK_PHOTON=0`).
+   - Layers `0, 1, 3, 4`, Layer 2's local path, `markov_head`, and `hv101k` `draft_unembed` remain **unchanged**. Layer 2 keeps an exact BF16 local tail (`W_loc = 128`, `144`-slot ring = `0.56 MiB/stream`; bit-identical on `context <= 128`) and compresses older verified target-anchored `fused[2]` features at **`1/8`-rate** through `ChunkPooler` (`C = 8`, content-adaptive softmax pooling + rank-512 SwiGLU residual) + causal `ContextConverter` (`R = 4` depthwise conv) -> dedicated coarse K/V projections (RoPE at chunk midpoint `8c + 4`) -> symmetric INT8 coarse pool (`32.5 MiB/stream` @ 131K, `65 MiB/stream` @ 262K) + 48 per-Q-head learned log-weight biases `beta_coarse`, merged with the local tail in one online-softmax LSE reduction (`7` zero-spill kernels in [`zig/kernels/cuda/inkling2/dspark_photon.cuh`](zig/kernels/cuda/inkling2/dspark_photon.cuh)).
+   - Cuts total 5-layer DSpark KV **`10.8×` at 131K** (`528 -> 49 MiB/stream`) and **`12.8×` at 262K** (`1,040 -> 81 MiB/stream`), and shrinks attention partials `8.7×` (`26 -> 3 MiB/stream`).
+
+### Measured TP=4 Results (`4× NVIDIA CMP 170HX 80 GiB`, `Inkling-2-Small-FITQ-V2-3.75bpw`, `--kv-cache int8`)
+
+| Metric | Stock BF16 DSpark (`131K`) | INT8 Global KV (`131K`) | **PHOTON `C=8` (`131K`)** | **PHOTON `C=8` (`262K`)** |
+|---|---:|---:|---:|---:|
+| **DSpark KV / stream** | 528 MiB | 276 MiB (`-48%`) | **49 MiB (`10.8×`)** | **81 MiB (`12.8×`)** |
+| **Attention partials / stream** | 416 MiB static | 24 MiB | **3 MiB (`8.7×`)** | **6 MiB** |
+| **Rank 0 total / stream** | 1.18 GiB | 0.96 GiB | **0.72 GiB** | **1.26 GiB** |
+| **Concurrent streams (Rank 0)** | `4` | `6` (`+50%`) | **`8` (`2.0×`)** | **`4` (`2×` context)** |
+| **Calibrated draft `block_ms`** | 2.22 ms | 2.24 ms | **2.22 ms** | **2.25 ms** |
+| **`C8` aggregate decode (med TTFT)** | 253.0 tok/s (1,301 ms) | 271.6 tok/s (416 ms) | **353.6 tok/s (`+39.8%`, 540 ms)** | — |
+| **`119.5K` single-stream decode** | 115.2 tok/s (`143/283`) | 117.4 tok/s (`157/380`) | **136.3 tok/s (`+18.4%`, `159/329`)** | — |
+| **Needle-in-a-Haystack recall** | — | — | **PASS @ 115K (`152.9 tok/s`)** | **PASS @ 216K (`120.7 tok/s`)** |
+
+### Quick Start (`Inkling-2-Small` + PHOTON `C = 8` Drafter)
+
+```sh
+# Download the verified PHOTON C=8 FITQ 1.0 drafter (1.214 GB)
+hf download cambash23/Inkling-2-Small-DSpark-PHOTON-C8-FITQ-4.00bpw-hv101k \
+  --local-dir ./Inkling-2-Small-DSpark-PHOTON-C8-FITQ-4.00bpw-hv101k
+
+# Serve TP=4 with --kv-cache int8 (Rank 0 passes --drafter; Ranks 1..3 pass --no-drafts)
+# 131K x 8 streams: --context 131072 --parallel 8
+# 262K x 4 streams: --context 262144 --parallel 4
+tensorfold-native serve ./Inkling-2-Small-FITQ-V2-3.75bpw \
+  --drafter ./Inkling-2-Small-DSpark-PHOTON-C8-FITQ-4.00bpw-hv101k \
+  --context 131072 --parallel 8 --tp 4 --kv-cache int8 --rank 0
+```
+
+Environment switches:
+- `TF_INKLING2_DSPARK_KV_INT8=0|1` — override DSpark Layer-2 INT8 global KV (defaults to matching target `--kv-cache int8`).
+- `TF_INKLING2_DSPARK_PHOTON=0|1` — disable/enable auto-detected PHOTON `C = 8` Layer-2 compression when `layers.2.photon.*` records are present in `drafter.fitq`.
+- `TF_INKLING2_DSPARK_PLAIN_STREAMS=N` — concurrent stream threshold where rounds switch to plain batched decode (default `4`).
+
+### Credits & Inspiration (Inkling-2-Small TP=4 & PHOTON DSpark)
+
+This branch builds directly on upstream work and open research from the inference community:
+
+- **Ash Hart & TensorFold contributors** — [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (Apache-2.0), the native Zig + CUDA/Metal inference engine, speculative scheduler, and Inkling-2 CUDA foundation.
+- **Morrowmake** — [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) (FITQ 1.0 trellis quantization, `fitq drafter` container spec, and upstream FITQ CUDA kernels) and [`Morrowmake/Inkling-2-Mini-CMP-170HX-TensorFold`](https://github.com/Morrowmake/Inkling-2-Mini-CMP-170HX-TensorFold) / [`Morrowmake/vllm-cmp170hx`](https://github.com/Morrowmake/vllm-cmp170hx).
+- **Thinking Machines Lab** — [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small) (Apache-2.0), model architecture, and DSpark block-speculative Markov drafter.
+- **PHOTON** — *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), whose hierarchical chunked coarse context (`ChunkPooler`) and `ContextConverter` directly inspired our clean-room Target-Anchored PHOTON Layer-2 compression for DSpark.
+- **Recurloop** — [arXiv:2612.03907](https://arxiv.org/abs/2612.03907), evaluated during our companion Inkling-2-Mini drafter architecture ablations ([`shanedertrain/inkling-cmp-engine`](https://github.com/shanedertrain/inkling-cmp-engine)).
+- **Speculative decoding & attention kernels** — Leviathan, Kalman, and Matias ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), Chen et al. (2023), FlashAttention / FlashAttention-2 ([Dao et al.](https://github.com/Dao-AILab/flash-attention)), Flash-Decoding, and the CMP 170HX open-source bring-up community (`amoghmunikote`, `kate-land`, `scrameta`, `it-still-boots`).
+
 ## Docs
 
 - [Run guide](docs/run-guide.md): platform setup, requests, parallel requests, exact decoding, context compaction,
